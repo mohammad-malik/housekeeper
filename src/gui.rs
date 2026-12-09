@@ -1568,12 +1568,16 @@ fn failure_reason(output: &str) -> &'static str {
         return "the download isn't an AppImage";
     } else if o.contains("checking the download") && o.contains("took longer") {
         return "checking the download took too long";
+    } else if o.contains("the download is empty") {
+        return "the download was empty";
+    } else if o.contains("7z isn't installed") {
+        return "7z is needed to check the download";
     }
     if ["error: 404", "error: 410", "404 not found", "410 gone"].iter().any(|s| o.contains(s)) {
         "the download link is broken"
     } else if o.contains("curl: (22)") || o.contains("403 forbidden") {
         "the server refused the download"
-    } else if ["curl: (6)", "curl: (7)", "could not resolve", "unreachable", "timed out"].iter().any(|s| o.contains(s)) {
+    } else if ["curl: (6)", "curl: (7)", "curl: (28)", "could not resolve", "unreachable", "timed out"].iter().any(|s| o.contains(s)) {
         "couldn't reach the server"
     } else if o.contains("permission denied") {
         "permission denied"
@@ -1927,5 +1931,7 @@ mod tests {
         assert_eq!(r("Error: the download is damaged: its files don't read back whole"), "the download was damaged");
         assert_eq!(r("Error: checking the download: 7z took longer than 600s"), "checking the download took too long");
         assert_eq!(r("curl: (6) Could not resolve host"), "couldn't reach the server");
+        assert_eq!(r("curl: (28) Operation too slow"), "couldn't reach the server");
+        assert_eq!(r("Error: the download is empty"), "the download was empty");
     }
 }
