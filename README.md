@@ -16,6 +16,11 @@ rpm-ostree system image (including an update already staged for the next
 restart), Homebrew, and AppImages in `~/Applications` (electron-updater info,
 version from the .desktop file, app.asar or file name).
 
+In the window, updates run in place. "Update all" runs every one it can,
+one after another. System updates (`rpm-ostree`) need no password on
+Bazzite; other `sudo` fixes run together after a single password prompt.
+Only `ujust` recipes open a terminal, since they can ask questions.
+
 GitHub versions come from the public `releases/latest` page, so checks don't
 use up GitHub's 60-calls-an-hour API limit. `get` uses the API (for file
 checksums) and falls back to the release page when the API refuses.

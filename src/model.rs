@@ -107,8 +107,18 @@ impl Row {
         if fix.starts_with("https://") || prose {
             return url.map(|u| Action::Open(u.to_string())).unwrap_or(Action::None);
         }
-        if fix.contains("sudo ") || ["ujust", "distrobox", "rpm-ostree"].iter().any(|p| fix.starts_with(p)) {
+        // ujust recipes can ask questions, so they get a terminal.
+        if fix.starts_with("ujust") {
             return Action::Terminal(fix.to_string());
+        }
+        // rpm-ostree asks polkit itself (on Bazzite the desktop user needs no password),
+        // so a leading sudo isn't needed and it runs in the window.
+        if let Some(rest) = fix.strip_prefix("sudo ").map(str::trim_start).filter(|r| r.starts_with("rpm-ostree")) {
+            return Action::Run(rest.to_string());
+        }
+        // Anything else that needs root runs in the window behind one password prompt.
+        if fix.contains("sudo ") {
+            return Action::Admin(fix.replace("sudo ", ""));
         }
         Action::Run(fix.to_string())
     }
@@ -118,7 +128,9 @@ impl Row {
 pub enum Action {
     /// Run in the background (no password needed).
     Run(String),
-    /// Needs a password or confirmation: run in a terminal window.
+    /// Needs root: run in the background as root, after one password prompt (pkexec).
+    Admin(String),
+    /// May ask questions: run in a terminal window.
     Terminal(String),
     /// Open a download page.
     Open(String),
@@ -138,8 +150,10 @@ mod tests {
         assert_eq!(with_fix("upcheck get demomusic"), Action::Run("upcheck get demomusic".into()));
         assert_eq!(with_fix("flatpak update --user -y a.b"), Action::Run("flatpak update --user -y a.b".into()));
         assert_eq!(with_fix("ujust update"), Action::Terminal("ujust update".into()));
-        assert!(matches!(with_fix("sudo rpm-ostree update --install x"), Action::Terminal(_)));
-        assert_eq!(with_fix("rpm-ostree upgrade"), Action::Terminal("rpm-ostree upgrade".into()));
+        assert_eq!(with_fix("sudo rpm-ostree update --install x"), Action::Run("rpm-ostree update --install x".into()));
+        assert_eq!(with_fix("rpm-ostree upgrade"), Action::Run("rpm-ostree upgrade".into()));
+        assert_eq!(with_fix("distrobox upgrade box"), Action::Run("distrobox upgrade box".into()));
+        assert_eq!(with_fix("sudo dnf upgrade -y x"), Action::Admin("dnf upgrade -y x".into()));
         assert_eq!(with_fix("Restart the computer to finish installing 45.20261207."), Action::None);
         assert_eq!(
             with_fix("Re-run the Nightly installer: https://github.com/a/b"),

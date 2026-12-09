@@ -231,6 +231,14 @@ fn setup_style(ctx: &egui::Context) {
 
 // ── State ─────────────────────────────────────────────────────────────────────
 
+/// One update to run: the row's name, the shell command, and whether it needs root.
+#[derive(Clone)]
+struct Task {
+    name: String,
+    cmd: String,
+    admin: bool,
+}
+
 enum Msg {
     Checked(Result<Vec<Row>, String>),
     JobStarted { name: String },
@@ -360,17 +368,31 @@ impl Gui {
     }
 
     /// Run background actions one after another, then check again.
-    fn start_jobs(&mut self, ctx: &egui::Context, items: Vec<(String, String)>) {
+    /// Items that need root (`admin`) run first, together, behind a single password prompt.
+    fn start_jobs(&mut self, ctx: &egui::Context, items: Vec<Task>) {
         if !self.jobs.values().any(Job::active) {
             self.batch = (0, 0);
         }
         self.batch.1 += items.len();
-        for (name, _) in &items {
-            self.jobs.insert(name.clone(), Job::Queued);
+        for t in &items {
+            self.jobs.insert(t.name.clone(), Job::Queued);
         }
         let (tx, ctx, demo) = (self.tx.clone(), ctx.clone(), self.demo.is_some());
         std::thread::spawn(move || {
-            for (name, cmd) in items {
+            let (admin, user): (Vec<Task>, Vec<Task>) = items.into_iter().partition(|t| t.admin);
+            if !admin.is_empty() {
+                for t in &admin {
+                    let _ = tx.send(Msg::JobStarted { name: t.name.clone() });
+                }
+                ctx.request_repaint();
+                let cmds: Vec<String> = admin.iter().map(|t| t.cmd.clone()).collect();
+                let results = if demo { admin.iter().map(|t| demo::job(&t.name)).collect() } else { run_admin(&cmds) };
+                for (t, (ok, output)) in admin.into_iter().zip(results) {
+                    let _ = tx.send(Msg::JobDone { name: t.name, ok, output });
+                }
+                ctx.request_repaint();
+            }
+            for Task { name, cmd, .. } in user {
                 let _ = tx.send(Msg::JobStarted { name: name.clone() });
                 ctx.request_repaint();
                 let (ok, output) = if demo { demo::job(&name) } else { run_shell(&cmd) };
@@ -479,7 +501,7 @@ impl Gui {
 
     // ── Header ────────────────────────────────────────────────────────────────
 
-    fn header(&mut self, ui: &mut Ui, background: &[(String, String)]) {
+    fn header(&mut self, ui: &mut Ui, background: &[Task]) {
         let p = pal(ui);
         let ctx = ui.ctx().clone();
         let open = |r: &&Row| self.jobs.get(&r.name) != Some(&Job::Done);
@@ -628,16 +650,17 @@ impl Gui {
                         }
                     }
                     if let Some(label) = primary {
+                        let password = if background.iter().any(|t| t.admin) { " Asks for your password once." } else { "" };
                         let hover = if n == pending {
-                            "Runs every update in the background, one after another.".to_string()
+                            format!("Runs every update here, one after another.{password}")
                         } else {
                             let rest = pending.saturating_sub(n);
                             let others = if rest == 1 {
-                                "The other one needs a password or a download page, so it keeps its own button.".to_string()
+                                "The other one needs a download page or a terminal, so it keeps its own button.".to_string()
                             } else {
-                                format!("The other {rest} need a password or a download page, so they keep their own buttons.")
+                                format!("The other {rest} need a download page or a terminal, so they keep their own buttons.")
                             };
-                            format!("Runs {} in the background. {others}", plural(n, "update"))
+                            format!("Runs {} here.{password} {others}", plural(n, "update"))
                         };
                         let r = button(ui, &label, Some(Icon::Download), Kind::Primary, !self.checking);
                         let r = if self.checking { r.on_hover_text("Available when the check finishes.") } else { r.on_hover_text(hover) };
@@ -955,7 +978,12 @@ impl Gui {
         // The one thing left to do gets the filled primary button, since the header shows none.
         let kind = if self.solo.as_deref() == Some(name.as_str()) { Kind::Primary } else { Kind::Secondary };
         match row.action() {
-            Action::Run(cmd) => {
+            action @ (Action::Run(_) | Action::Admin(_)) => {
+                let task = match action {
+                    Action::Admin(cmd) => Task { name: name.clone(), cmd, admin: true },
+                    Action::Run(cmd) => Task { name: name.clone(), cmd: with_self(&cmd), admin: false },
+                    _ => unreachable!(),
+                };
                 // A check under way may change this row, so wait for it.
                 let wait = busy || self.checking;
                 let r = button_for(ui, &label, &format!("{label} {name}{versions}"), Some(icon), kind, !wait);
@@ -964,10 +992,11 @@ impl Gui {
                 } else if self.checking {
                     r.on_hover_text("Available when the check finishes.")
                 } else {
-                    r.on_hover_text(format!("Runs in the background:\n{hover}"))
+                    let how = if task.admin { "Asks for your password, then runs here" } else { "Runs in the background" };
+                    r.on_hover_text(format!("{how}:\n{hover}"))
                 };
                 if r.clicked() {
-                    self.start_jobs(ui.ctx(), vec![(name.clone(), with_self(&cmd))]);
+                    self.start_jobs(ui.ctx(), vec![task]);
                 }
             }
             Action::Terminal(cmd) => {
@@ -1141,12 +1170,13 @@ impl eframe::App for Gui {
             self.check_again(&ctx);
         }
 
-        let background: Vec<(String, String)> = self
+        let background: Vec<Task> = self
             .rows
             .iter()
             .filter(|r| r.status == Status::Update && !self.jobs.contains_key(&r.name))
             .filter_map(|r| match r.action() {
-                Action::Run(cmd) => Some((r.name.clone(), with_self(&cmd))),
+                Action::Run(cmd) => Some(Task { name: r.name.clone(), cmd: with_self(&cmd), admin: false }),
+                Action::Admin(cmd) => Some(Task { name: r.name.clone(), cmd, admin: true }),
                 _ => None,
             })
             .collect();
@@ -1159,7 +1189,7 @@ impl eframe::App for Gui {
         self.solo = if self.error.is_some() {
             None
         } else if background.len() == 1 {
-            Some(background[0].0.clone())
+            Some(background[0].name.clone())
         } else if background.is_empty() && actionable.len() == 1 {
             Some(actionable[0].name.clone())
         } else {
@@ -1225,8 +1255,8 @@ fn button_view(row: &Row, failed: bool) -> Option<(Icon, String)> {
     let install = row.status == Status::NotInstalled;
     let verb = if install { "Install" } else { "Update" };
     match row.action() {
-        Action::Run(_) if failed => Some((Icon::Refresh, "Retry".into())),
-        Action::Run(_) => Some((if install { Icon::Plus } else { Icon::Download }, verb.into())),
+        Action::Run(_) | Action::Admin(_) if failed => Some((Icon::Refresh, "Retry".into())),
+        Action::Run(_) | Action::Admin(_) => Some((if install { Icon::Plus } else { Icon::Download }, verb.into())),
         Action::Terminal(_) => Some((Icon::Terminal, format!("{verb} in terminal"))),
         Action::Open(_) => Some((Icon::External, "Open download page".into())),
         Action::None => None,
@@ -1559,6 +1589,9 @@ fn strip_common(a: &str, b: &str) -> (String, String) {
 /// The reason an update failed, in plain words. The full output stays in the log.
 fn failure_reason(output: &str) -> &'static str {
     let o = output.to_lowercase();
+    if o.contains("password prompt was cancelled") {
+        return "the password prompt was cancelled";
+    }
     // upcheck's own download checks first: they name the problem exactly.
     if o.contains("different kind of processor") {
         return "the download is for a different processor";
@@ -1808,17 +1841,63 @@ fn with_self(cmd: &str) -> String {
 
 fn run_shell(cmd: &str) -> (bool, String) {
     match Command::new("sh").arg("-c").arg(format!("{{ {cmd}\n}} 2>&1")).stdin(Stdio::null()).output() {
-        Ok(out) => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            // Drop curl's progress-bar lines.
-            let clean: Vec<&str> = text
-                .split(['\n', '\r'])
-                .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#') && !l.trim_end().ends_with('%'))
-                .collect();
-            (out.status.success(), clean.join("\n"))
-        }
+        Ok(out) => (out.status.success(), clean_output(&String::from_utf8_lossy(&out.stdout))),
         Err(e) => (false, e.to_string()),
     }
+}
+
+/// Drop blank lines and curl's progress-bar lines.
+fn clean_output(text: &str) -> String {
+    text.split(['\n', '\r'])
+        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#') && !l.trim_end().ends_with('%'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+const CANCELLED: &str = "The password prompt was cancelled, so nothing was changed.";
+
+/// Run several root commands under one `pkexec`, so the user types the password once.
+/// Markers around each command split the output and exit status back out per command.
+fn run_admin(cmds: &[String]) -> Vec<(bool, String)> {
+    let mut script = String::new();
+    for (i, c) in cmds.iter().enumerate() {
+        // A newline before "}": a `# comment` at the end of the command must not swallow it.
+        script.push_str(&format!("echo '@@upcheck-job {i}'\n{{ {c}\n}} 2>&1\necho \"@@upcheck-rc {i} $?\"\n"));
+    }
+    match Command::new("pkexec").args(["sh", "-c", &script]).stdin(Stdio::null()).output() {
+        Ok(out) => split_admin(&String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr), cmds.len()),
+        Err(e) => vec![(false, format!("couldn't ask for the password: could not start pkexec: {e}")); cmds.len()],
+    }
+}
+
+fn split_admin(stdout: &str, stderr: &str, n: usize) -> Vec<(bool, String)> {
+    let mut text = vec![String::new(); n];
+    let mut rc: Vec<Option<bool>> = vec![None; n];
+    let mut at = None;
+    for line in stdout.lines() {
+        if let Some(i) = line.strip_prefix("@@upcheck-job ").and_then(|i| i.trim().parse::<usize>().ok()).filter(|i| *i < n) {
+            at = Some(i);
+        } else if let Some(rest) = line.strip_prefix("@@upcheck-rc ") {
+            let mut it = rest.split_whitespace().map(|x| x.parse::<i32>().ok());
+            if let (Some(Some(i)), Some(Some(code))) = (it.next(), it.next()) {
+                if let Some(slot) = rc.get_mut(i as usize) {
+                    *slot = Some(code == 0);
+                }
+            }
+            at = None;
+        } else if let Some(i) = at {
+            text[i].push_str(line);
+            text[i].push('\n');
+        }
+    }
+    (0..n)
+        .map(|i| match rc[i] {
+            Some(ok) => (ok, clean_output(&text[i])),
+            // Never started: the prompt was dismissed or refused, or an earlier command stopped the script.
+            None if rc.iter().all(Option::is_none) => (false, format!("{CANCELLED}\n{}", stderr.trim())),
+            None => (false, "Didn't run.".to_string()),
+        })
+        .collect()
 }
 
 fn open_terminal(cmd: &str) -> Result<(), String> {
@@ -1933,5 +2012,15 @@ mod tests {
         assert_eq!(r("curl: (6) Could not resolve host"), "couldn't reach the server");
         assert_eq!(r("curl: (28) Operation too slow"), "couldn't reach the server");
         assert_eq!(r("Error: the download is empty"), "the download was empty");
+        assert_eq!(r(super::CANCELLED), "the password prompt was cancelled");
+    }
+
+    #[test]
+    fn splits_one_password_run_per_command() {
+        let out = "@@upcheck-job 0\nok line\n@@upcheck-rc 0 0\n@@upcheck-job 1\nboom\n@@upcheck-rc 1 3\n";
+        let r = super::split_admin(out, "", 2);
+        assert_eq!(r, vec![(true, "ok line".to_string()), (false, "boom".to_string())]);
+        let cancelled = super::split_admin("", "Error executing command as another user: Not authorized", 2);
+        assert!(cancelled.iter().all(|(ok, t)| !ok && t.starts_with(super::CANCELLED)));
     }
 }
