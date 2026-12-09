@@ -16,6 +16,18 @@ rpm-ostree system image (including an update already staged for the next
 restart), Homebrew, and AppImages in `~/Applications` (electron-updater info,
 version from the .desktop file, app.asar or file name).
 
+The window shows each app's own icon: read out of the AppImage without
+running it (cached in `~/.cache/upcheck/icons`), Flatpak's exported icon,
+or the icon named by the app's .desktop file in your icon theme. Apps with
+no icon keep a coloured letter.
+
+"Manage apps" in the window lists every app upcheck knows about. Untick one
+to add it to `ignore` in sources.toml; tick it to check it again. "Add app"
+appends an `[[app]]` entry (AppImage, Flatpak or RPM, updated from GitHub
+releases or a JSON file), checked by the same rules as a hand-written one.
+"Edit raw…" opens sources.toml in your editor and checks again when you
+save. Changes keep the file's comments and layout.
+
 In the window, updates run in place. "Update all" runs every one it can,
 one after another. System updates (`rpm-ostree`) need no password on
 Bazzite; other `sudo` fixes run together after a single password prompt.
