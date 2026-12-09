@@ -5,8 +5,8 @@ edition = "2024"
 description = "Check every app on this machine for updates: Flatpak, AppImages, Homebrew, rpm-ostree and niche apps."
 
 [dependencies]
-eframe = "0.38.0"
-egui_extras = { version = "0.38.0", default-features = false, features = ["file", "image", "svg"] }
+async-channel = "2.5"
+gpui-kit = "0.13.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["arbitrary_precision"] }

@@ -54,5 +54,12 @@ Niche apps live in `~/.config/upcheck/sources.toml` (default: `sources.toml`
 in this repo). Sources: GitHub releases, any JSON manifest, or an RPM repo.
 
 Build: `cargo build --release && install -m755 target/release/upcheck ~/.local/bin/`
+The window uses GPUI, so building needs a C toolchain and the Wayland, X11,
+xkbcommon, Vulkan and fontconfig headers. On Fedora (in a toolbox or
+distrobox, not on an atomic host): `dnf install gcc gcc-c++ clang cmake make
+pkgconf-pkg-config libxkbcommon-devel libxkbcommon-x11-devel wayland-devel
+vulkan-loader-devel fontconfig-devel freetype-devel libxcb-devel libX11-devel
+libXi-devel openssl-devel alsa-lib-devel zstd perl`. The window needs a Vulkan
+driver at run time.
 Needs `curl`, `7z`, `timeout` and `sha256sum` (coreutils), and
 `gzip`/`zstd`/`xz` for RPM repos, at run time.
