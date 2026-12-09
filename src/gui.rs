@@ -207,6 +207,10 @@ fn setup_style(ctx: &egui::Context) {
             v.selection.bg_fill = p.link.gamma_multiply(0.35);
             v.selection.stroke = Stroke::new(2.0, p.link);
             v.window_corner_radius = CornerRadius::same(10);
+            // Paused controls stay readable on white.
+            if theme == Theme::Light {
+                v.disabled_alpha = 0.6;
+            }
             v.menu_corner_radius = CornerRadius::same(8);
             let w = &mut v.widgets;
             w.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
@@ -478,20 +482,26 @@ impl Gui {
     fn header(&mut self, ui: &mut Ui, background: &[(String, String)]) {
         let p = pal(ui);
         let ctx = ui.ctx().clone();
-        let pending = self.rows.iter().filter(|r| r.status == Status::Update && self.jobs.get(&r.name) != Some(&Job::Done)).count();
+        let open = |r: &&Row| self.jobs.get(&r.name) != Some(&Job::Done);
+        let pending = self.rows.iter().filter(|r| r.status == Status::Update).filter(open).count();
+        let missing = self.rows.iter().filter(|r| r.status == Status::NotInstalled).filter(open).count();
         // Apps whose update status we couldn't confirm.
         let unverified = self.rows.iter().filter(|r| matches!(r.status, Status::Error | Status::Unknown | Status::NoSource)).count();
         let first_check = self.checking && self.rows.is_empty() && self.error.is_none();
         let busy = self.busy();
         // Re-checking right after updates ran: confirming they took.
         let verifying = self.checking && !first_check && !busy && self.jobs.values().any(|j| *j == Job::Done);
+        let rechecking = self.checking && !first_check && !busy && !verifying;
         let failed = self.jobs.values().filter(|j| matches!(j, Job::Failed { .. })).count();
         let is_install = |name: &str| self.rows.iter().any(|r| r.name == name && r.status == Status::NotInstalled);
         let current = self.jobs.iter().find(|(_, j)| **j == Job::Running).map(|(n, _)| n.clone()).unwrap_or_default();
         let doing = if is_install(&current) { "Installing" } else { "Updating" };
+        let (done, all) = self.batch;
+        // While a batch runs, the tile is a ring that fills as apps finish.
+        let progress = (busy && all > 1).then(|| done as f32 / all as f32);
 
         // Tile, title and subtitle for the current state.
-        let (tile_fill, tile_icon, icon_color) = if first_check || verifying {
+        let (tile_fill, tile_icon, icon_color) = if first_check || verifying || rechecking {
             (p.chip, Icon::Spinner, p.dim)
         } else if busy {
             (p.accent, Icon::Spinner, p.on_accent)
@@ -499,6 +509,8 @@ impl Gui {
             (p.err, Icon::Alert, p.on_status)
         } else if pending > 0 {
             (p.accent, Icon::Download, p.on_accent)
+        } else if missing > 0 {
+            (p.chip, Icon::Plus, p.dim)
         } else if unverified > 0 {
             (p.chip, Icon::Check, p.dim)
         } else {
@@ -506,12 +518,18 @@ impl Gui {
         };
         let title = if first_check {
             "Checking for updates…".to_string()
+        } else if busy {
+            if all > 1 { "Updating apps…".to_string() } else { format!("{doing}…") }
         } else if verifying {
             "Verifying updates…".to_string()
+        } else if rechecking {
+            "Checking again…".to_string()
         } else if self.error.is_some() {
             "Couldn't check for updates".to_string()
         } else if pending > 0 {
             format!("Update{} available", if pending == 1 { "" } else { "s" })
+        } else if missing > 0 {
+            format!("{} not installed", plural(missing, "app"))
         } else if unverified > 0 {
             "No updates found".to_string()
         } else {
@@ -520,40 +538,34 @@ impl Gui {
         let total = self.rows.len();
         let t = self.checked_at.clone().unwrap_or_default();
         let subtitle = if busy {
-            let (done, all) = self.batch;
-            if all > 1 {
-                format!("{doing} {current} ({} of {all})…", (done + 1).min(all))
-            } else {
-                format!("{doing} {current}…")
-            }
+            format!("{doing} {}…", elide(&current, 22))
         } else if verifying {
             "Making sure the new versions are in place".to_string()
-        } else if self.checking && !first_check {
-            "Checking again…".to_string()
+        } else if rechecking {
+            "Looking at every app again".to_string()
         } else if first_check {
             "Looking at Flatpak, the system image, Homebrew, AppImages and tracked apps".to_string()
         } else if self.error.is_some() {
-            if self.checked_at.is_some() {
-                format!("Your tracked apps file has a problem. The list below is from {t}.")
-            } else {
-                "Your tracked apps file has a problem".to_string()
-            }
-        } else if pending == 0 && unverified == 0 {
-            format!("Last checked at {t}")
+            if self.checked_at.is_some() { format!("The list below is from {t}.") } else { "Nothing was checked.".to_string() }
         } else if unverified > 0 {
             format!("{} of {} checked at {t}", total - unverified, plural(total, "app"))
+        } else if pending == 0 && missing == 0 {
+            format!("Last checked at {t}")
         } else {
             format!("{} checked at {t}", plural(total, "app"))
         };
-        // Failures stay visible in the header, in red, until the next check clears them.
-        let mut sub = LayoutJob::simple_singleline(subtitle, font(13.0, ""), p.dim);
+        // Failures stay in the header, in red and first, so a long line can't push them out of view.
+        let mut sub = LayoutJob::default();
+        let plain = egui::TextFormat { font_id: font(13.0, ""), color: p.dim, ..Default::default() };
         if failed > 0 {
             let what = match self.jobs.iter().find(|(_, j)| matches!(j, Job::Failed { .. })) {
                 Some((n, _)) if failed == 1 && is_install(n) => "1 install failed".to_string(),
                 _ => format!("{} failed", plural(failed, "update")),
             };
-            sub.append(&format!("  ·  {what}"), 0.0, egui::TextFormat { font_id: font(13.0, MEDIUM), color: p.err, ..Default::default() });
+            sub.append(&what, 0.0, egui::TextFormat { font_id: font(13.0, MEDIUM), color: p.err, ..Default::default() });
+            sub.append("  ·  ", 0.0, plain.clone());
         }
+        sub.append(&subtitle, 0.0, plain);
         let n = background.len();
         // One app to run: its row's own button is the primary one, so the header needs none.
         let header_primary = n > 1 && !busy;
@@ -561,67 +573,91 @@ impl Gui {
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(46.0, 46.0), Sense::hover());
             ui.painter().rect_filled(rect, 12.0, tile_fill);
-            paint_icon(ui, Rect::from_center_size(rect.center(), Vec2::splat(22.0)), tile_icon, icon_color, 2.2);
+            if let Some(f) = progress {
+                let c = rect.center();
+                ui.painter().circle_stroke(c, 11.0, Stroke::new(3.0, icon_color.gamma_multiply(0.3)));
+                let a0 = -std::f32::consts::FRAC_PI_2;
+                let pts: Vec<Pos2> = (0..=40).map(|i| a0 + std::f32::consts::TAU * f.max(0.04) * i as f32 / 40.0).map(|a| c + vec2(a.cos(), a.sin()) * 11.0).collect();
+                ui.painter().add(egui::Shape::line(pts, Stroke::new(3.0, icon_color)));
+            } else {
+                paint_icon(ui, Rect::from_center_size(rect.center(), Vec2::splat(22.0)), tile_icon, icon_color, 2.2);
+            }
             ui.add_space(6.0);
 
             // Buttons on the right, title takes the rest.
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if busy {
-                    button(ui, &format!("{doing}…"), Some(Icon::Spinner), Kind::Busy, false);
-                } else if header_primary {
-                    let label = if n == pending {
-                        "Update all".to_string()
-                    } else {
-                        format!("Update {}", plural(n, "app"))
-                    };
-                    let hover = if n == pending {
-                        "Runs every update in the background, one after another.".to_string()
-                    } else {
-                        let rest = pending - n;
-                        let others = if rest == 1 {
-                            "The other one needs a password or a download page, so it keeps its own button.".to_string()
-                        } else {
-                            format!("The other {rest} need a password or a download page, so they keep their own buttons.")
-                        };
-                        format!("Runs {} in the background. {others}", plural(n, "update"))
-                    };
-                    let r = button(ui, &label, Some(Icon::Download), Kind::Primary, !self.checking);
-                    let r = if self.checking { r.on_hover_text("Available when the check finishes.") } else { r.on_hover_text(hover) };
-                    if r.clicked() {
-                        self.start_jobs(&ctx, background.to_vec());
-                    }
-                }
-                // On the very first check the whole window says "checking", so no button is needed.
-                if !first_check {
+                let narrow = ctx.content_rect().width() < if header_primary || busy { 740.0 } else { 680.0 };
+                // What goes on the right, left to right.
+                let count = progress.map(|_| format!("{} of {all}", (done + 1).min(all)));
+                let check = (!first_check).then(|| {
                     let (icon, label, kind) =
                         if self.checking { (Icon::Spinner, "Checking…", Kind::Busy) } else { (Icon::Refresh, "Check again", Kind::Secondary) };
                     // In a narrow window this button shrinks to its icon so the title keeps room.
-                    let limit = if header_primary || busy { 740.0 } else { 680.0 };
-                    let shown = if ctx.content_rect().width() < limit { "" } else { label };
-                    let r = button_for(ui, shown, label, Some(icon), kind, !busy);
-                    let tip = if busy {
-                        "Available when the updates finish."
-                    } else if self.checking {
-                        "Checking for updates…"
-                    } else {
-                        "Check every app again (F5)"
-                    };
-                    let r = r.on_hover_text(tip);
-                    if r.clicked() {
-                        self.check_again(&ctx);
-                    }
+                    (icon, label, if narrow { "" } else { label }, kind)
+                });
+                let primary = header_primary.then(|| if n == pending { "Update all".to_string() } else { format!("Update {}", plural(n, "app")) });
+                // Lay them out left to right inside a measured box, so Tab visits them in reading order.
+                let gap = ui.spacing().item_spacing.x;
+                let measure = |t: &str, f: FontId| ui.painter().layout_no_wrap(t.to_string(), f, p.text).size().x;
+                let mut width = 0.0;
+                if let Some(c) = &count {
+                    width += measure(c, font(13.5, MEDIUM)) + gap;
                 }
+                if let Some((_, _, shown, kind)) = check {
+                    width += button_width(ui, shown, kind) + gap;
+                }
+                if let Some(label) = &primary {
+                    width += button_width(ui, label, Kind::Primary) + gap;
+                }
+                ui.allocate_ui_with_layout(vec2((width - gap).max(0.0), 46.0), Layout::left_to_right(Align::Center), |ui| {
+                    if let Some(c) = count {
+                        ui.label(RichText::new(c).font(font(13.5, MEDIUM)).color(p.dim));
+                    }
+                    if let Some((icon, label, shown, kind)) = check {
+                        let r = button_for(ui, shown, label, Some(icon), kind, !busy);
+                        let tip = if busy {
+                            "Available when the updates finish."
+                        } else if self.checking {
+                            "Checking for updates…"
+                        } else {
+                            "Check every app again (F5)"
+                        };
+                        if r.on_hover_text(tip).clicked() {
+                            self.check_again(&ctx);
+                        }
+                    }
+                    if let Some(label) = primary {
+                        let hover = if n == pending {
+                            "Runs every update in the background, one after another.".to_string()
+                        } else {
+                            let rest = pending.saturating_sub(n);
+                            let others = if rest == 1 {
+                                "The other one needs a password or a download page, so it keeps its own button.".to_string()
+                            } else {
+                                format!("The other {rest} need a password or a download page, so they keep their own buttons.")
+                            };
+                            format!("Runs {} in the background. {others}", plural(n, "update"))
+                        };
+                        let r = button(ui, &label, Some(Icon::Download), Kind::Primary, !self.checking);
+                        let r = if self.checking { r.on_hover_text("Available when the check finishes.") } else { r.on_hover_text(hover) };
+                        if r.clicked() {
+                            self.start_jobs(&ctx, background.to_vec());
+                        }
+                    }
+                });
                 ui.add_space(8.0);
 
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.horizontal(|ui| {
-                        ui.add(egui::Label::new(RichText::new(title).font(font(21.0, SEMIBOLD)).color(p.text)).truncate());
-                        if pending > 0 && !first_check && self.error.is_none() {
+                        let r = ui.add(egui::Label::new(RichText::new(title).font(font(21.0, SEMIBOLD)).color(p.text)).truncate());
+                        live(ui, &r);
+                        if pending > 0 && !first_check && !busy && self.error.is_none() {
                             count_badge(ui, pending, p.accent, p.on_accent, &plural(pending, "update"));
                         }
                     });
-                    ui.add(egui::Label::new(sub).truncate());
+                    let r = ui.add(egui::Label::new(sub).truncate());
+                    live(ui, &r);
                 });
             });
         });
@@ -704,7 +740,7 @@ impl Gui {
             let (hint, hint_color) = match &list[0].note {
                 // "No update source" always says how to add one.
                 Some(n) if shared && status == Status::NoSource => (format!("{n} {hint}"), p.dim),
-                Some(n) if shared => (n.clone(), if status == Status::Error { p.err } else { p.dim }),
+                Some(n) if shared => (n.clone(), p.dim),
                 _ if any_note && status != Status::NoSource => (String::new(), p.dim),
                 _ => (hint.to_string(), p.dim),
             };
@@ -713,8 +749,11 @@ impl Gui {
             // Rows with nothing to do are drawn smaller.
             let compact = status == Status::Error;
             // One action column per section, as wide as its widest button, so versions line up.
-            let slot = list.iter().map(|r| self.slot_width(ui, r)).fold(0.0, f32::max);
+            // In a small window each row fits only what it shows now, so names and versions keep their room.
+            let roomy = ui.available_width() - 28.0 >= 560.0;
+            let slot = list.iter().map(|r| self.slot_width(ui, r, roomy)).fold(0.0, f32::max);
             for row in list {
+                let slot = if roomy { slot } else { self.slot_width(ui, row, false) };
                 self.row_ui(ui, row, compact, !shared, slot);
                 ui.add_space(if compact { 4.0 } else { 6.0 });
             }
@@ -725,7 +764,9 @@ impl Gui {
             ui.add_space(if first { 4.0 } else { 16.0 });
             // Open by default when there's nothing else to look at.
             let open = self.show_ok.unwrap_or(!attention);
-            if collapsible_header(ui, ok.len(), open).clicked() {
+            // With nothing else to show, the header already says "up to date": don't say it again.
+            let title = if attention { "Up to date" } else { "Your apps" };
+            if collapsible_header(ui, title, ok.len(), open).clicked() {
                 self.show_ok = Some(!open);
             }
             if open {
@@ -741,7 +782,13 @@ impl Gui {
 
     fn row_ui(&mut self, ui: &mut Ui, row: &Row, compact: bool, show_note: bool, slot: f32) {
         let p = pal(ui);
-        let margin = if compact { Margin::symmetric(12, 7) } else { Margin::symmetric(14, 12) };
+        // A second line of text (note, failure, terminal hint) already adds weight at the bottom.
+        let job = self.jobs.get(&row.name);
+        let extra = (show_note && row.note.is_some()) || matches!(job, Some(Job::Failed { .. } | Job::Launched));
+        let mut margin = if compact { Margin::symmetric(12, 7) } else { Margin::symmetric(14, 12) };
+        if extra && !compact {
+            margin.bottom = 7;
+        }
         let mut card = egui::Frame::new()
             .fill(p.card)
             .stroke(Stroke::new(1.0, p.border))
@@ -769,7 +816,7 @@ impl Gui {
                         ui.add_space(6.0);
                     }
                     // Versions get what the name doesn't need.
-                    let room = ui.available_width() - name_w.min(if narrow { 120.0 } else { 150.0 }) - 24.0;
+                    let room = ui.available_width() - name_w.min(if narrow { 160.0 } else { 150.0 }) - 24.0;
                     version_ui(ui, row, narrow, done, room);
                     ui.add_space(4.0);
                     let name = RichText::new(&row.name).font(name_font).color(p.text);
@@ -795,10 +842,10 @@ impl Gui {
             });
             let indent = badge + 12.0;
             if let Some(note) = row.note.as_deref().filter(|_| show_note) {
-                let color = if row.status == Status::Error { p.err } else { p.dim };
+                // A check that couldn't run is usually temporary (a rate limit, a timeout): calm grey, not red.
                 ui.horizontal(|ui| {
                     ui.add_space(indent);
-                    ui.add(egui::Label::new(RichText::new(note).size(12.5).color(color)).wrap());
+                    ui.add(egui::Label::new(RichText::new(note).size(12.5).color(p.dim)).wrap());
                 });
             }
             match self.jobs.get(&row.name).cloned() {
@@ -866,7 +913,7 @@ impl Gui {
 
     /// Width of a row's action column: room for what it shows now and for its button,
     /// so the column doesn't jump as a job moves through its states.
-    fn slot_width(&self, ui: &Ui, row: &Row) -> f32 {
+    fn slot_width(&self, ui: &Ui, row: &Row, steady: bool) -> f32 {
         let p = pal(ui);
         let measure = |t: &str, f: FontId| ui.painter().layout_no_wrap(t.to_string(), f, p.text).size().x;
         let button = |t: &str| measure(t, font(14.0, SEMIBOLD)) + 50.0;
@@ -875,7 +922,7 @@ impl Gui {
             Some((_, t, None)) => button(&t),
             None => return 0.0,
         };
-        let idle = button_view(row, false).map_or(0.0, |(_, t)| button(&t));
+        let idle = if steady { button_view(row, false).map_or(0.0, |(_, t)| button(&t)) } else { 0.0 };
         (now.max(idle) + 2.0).min(196.0)
     }
 
@@ -897,10 +944,10 @@ impl Gui {
             (None, Some(b)) => format!(", version {b}"),
             _ => String::new(),
         };
+        // The one thing left to do gets the filled primary button, since the header shows none.
+        let kind = if self.solo.as_deref() == Some(name.as_str()) { Kind::Primary } else { Kind::Secondary };
         match row.action() {
             Action::Run(cmd) => {
-                // The only app "Update all" would run gets the primary button here instead.
-                let kind = if self.solo.as_deref() == Some(name.as_str()) { Kind::Primary } else { Kind::Secondary };
                 let r = button_for(ui, &label, &format!("{label} {name}{versions}"), Some(icon), kind, !busy);
                 let r = if busy { r.on_hover_text("Wait for the current update to finish.") } else { r.on_hover_text(format!("Runs in the background:\n{hover}")) };
                 if r.clicked() {
@@ -908,7 +955,7 @@ impl Gui {
                 }
             }
             Action::Terminal(cmd) => {
-                let r = button_for(ui, &label, &format!("{verb} {name}{versions} in a terminal"), Some(icon), Kind::Secondary, true)
+                let r = button_for(ui, &label, &format!("{verb} {name}{versions} in a terminal"), Some(icon), kind, true)
                     .on_hover_text(format!("Opens a terminal, because this needs your password:\n{hover}"));
                 if r.clicked() {
                     let opened = if self.demo.is_some() { Ok(()) } else { open_terminal(&cmd) };
@@ -917,14 +964,16 @@ impl Gui {
                             self.jobs.insert(name.clone(), Job::Launched);
                         }
                         Err(e) => {
-                            self.log.push((LogKind::Failed, now(), format!("{name}: {e}")));
-                            self.log_open = true;
+                            let log_at = self.log.len();
+                            self.log.push((LogKind::Failed, now(), format!("{name} couldn't open a terminal")));
+                            self.log.push((LogKind::Output, String::new(), e));
+                            self.jobs.insert(name.clone(), Job::Failed { reason: "couldn't open a terminal", log_at });
                         }
                     }
                 }
             }
             Action::Open(url) => {
-                let r = button_for(ui, &label, &format!("Open the download page for {name}"), Some(icon), Kind::Secondary, true).on_hover_text(&hover);
+                let r = button_for(ui, &label, &format!("Open the download page for {name}"), Some(icon), kind, true).on_hover_text(&hover);
                 if r.clicked() && self.demo.is_none() {
                     let _ = Command::new("xdg-open").arg(&url).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
                 }
@@ -939,6 +988,12 @@ impl Gui {
         let p = pal(ui);
         let last = self.log.iter().rev().find(|(k, _, _)| *k != LogKind::Output).cloned();
         let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+        // With the Activity bar focused, Up and Down scroll the log instead of moving focus.
+        let mut nudge = 0.0;
+        if r.has_focus() && self.log_open {
+            ui.memory_mut(|m| m.set_focus_lock_filter(r.id, egui::EventFilter { vertical_arrows: true, ..Default::default() }));
+            nudge = ui.input(|i| if i.key_pressed(egui::Key::ArrowUp) { 40.0 } else if i.key_pressed(egui::Key::ArrowDown) { -40.0 } else { 0.0 });
+        }
         let summary = last.as_ref().map(|(_, _, t)| format!(". Latest: {t}")).unwrap_or_default();
         let label = format!("{} activity{summary}", if self.log_open { "Hide" } else { "Show" });
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
@@ -977,7 +1032,7 @@ impl Gui {
             ui.add_space(2.0);
             // Never take more than about a third of the window (less in a short one), so the list stays usable.
             let h = ui.ctx().content_rect().height();
-            let max_h = (h * if h < 520.0 { 0.22 } else { 0.3 } - 50.0).clamp(44.0, 200.0);
+            let max_h = (h * if h < 520.0 { 0.22 } else { 0.3 } - 50.0).clamp(74.0, 200.0);
             // A list drawn for the first time can't scroll yet: ask again next frame.
             let scroll = self.log_scroll;
             if was_ready {
@@ -1000,6 +1055,9 @@ impl Gui {
                         .auto_shrink([false, true])
                         .stick_to_bottom(focus.is_none())
                         .show(ui, |ui| {
+                            if nudge != 0.0 {
+                                ui.scroll_with_delta(vec2(0.0, nudge));
+                            }
                             ui.spacing_mut().item_spacing.y = 1.0;
                             for (i, (kind, time, line)) in self.log.iter().enumerate() {
                                 match kind {
@@ -1046,6 +1104,21 @@ impl eframe::App for Gui {
         self.receive(&ctx);
         let p = pal(ui);
 
+        // Page Up / Page Down / Home / End scroll the list.
+        let page: f32 = ctx.input(|i| {
+            if i.key_pressed(egui::Key::PageDown) {
+                -1.0
+            } else if i.key_pressed(egui::Key::PageUp) {
+                1.0
+            } else if i.key_pressed(egui::Key::Home) {
+                1.0e5
+            } else if i.key_pressed(egui::Key::End) {
+                -1.0e5
+            } else {
+                0.0
+            }
+        });
+
         // F5 or Ctrl+R checks again.
         let refresh = ctx.input(|i| i.key_pressed(egui::Key::F5) || (i.modifiers.command && i.key_pressed(egui::Key::R)));
         if refresh && !self.checking && !self.busy() {
@@ -1061,7 +1134,19 @@ impl eframe::App for Gui {
                 _ => None,
             })
             .collect();
-        self.solo = (background.len() == 1).then(|| background[0].0.clone());
+        // The one app left to act on, when the header has no primary button for it.
+        let actionable: Vec<&Row> = self
+            .rows
+            .iter()
+            .filter(|r| matches!(r.status, Status::Update | Status::NotInstalled) && !self.jobs.contains_key(&r.name) && !matches!(r.action(), Action::None))
+            .collect();
+        self.solo = if background.len() == 1 {
+            Some(background[0].0.clone())
+        } else if background.is_empty() && actionable.len() == 1 {
+            Some(actionable[0].name.clone())
+        } else {
+            None
+        };
         self.row_scroll = self.row_scroll_next.take();
 
         egui::Panel::top("header")
@@ -1083,6 +1168,10 @@ impl eframe::App for Gui {
             let width = panel.width().min(940.0);
             let left = panel.center().x - width / 2.0;
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                if page != 0.0 {
+                    let step = if page.abs() > 1.0 { page } else { page * ui.clip_rect().height() * 0.85 };
+                    ui.scroll_with_delta(vec2(0.0, step));
+                }
                 let area = ui.available_rect_before_wrap();
                 let column = Rect::from_x_y_ranges(left..=(left + width).min(area.right()), area.y_range());
                 ui.scope_builder(UiBuilder::new().max_rect(column), |ui| self.body(ui));
@@ -1097,6 +1186,20 @@ fn centered<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     let width = full.width().min(940.0);
     let rect = Rect::from_min_size(pos2(full.center().x - width / 2.0, full.top()), vec2(width, full.height()));
     ui.scope_builder(UiBuilder::new().max_rect(rect), add).inner
+}
+
+/// Width of a `button_for` with an icon, so a row of them can be laid out ahead of time.
+fn button_width(ui: &Ui, text: &str, kind: Kind) -> f32 {
+    if text.is_empty() {
+        return 34.0;
+    }
+    let weight = if kind == Kind::Secondary { MEDIUM } else { SEMIBOLD };
+    ui.painter().layout_no_wrap(text.to_string(), font(14.0, weight), Color32::WHITE).size().x + 22.0 + 28.0
+}
+
+/// Screen readers announce changes to this text without the user moving to it.
+fn live(ui: &Ui, r: &Response) {
+    ui.ctx().accesskit_node_builder(r.id, |n| n.set_live(egui::accesskit::Live::Polite));
 }
 
 /// The button a row offers when no job is showing: icon and label. `failed` makes it "Retry".
@@ -1122,7 +1225,7 @@ fn plural(n: usize, word: &str) -> String {
 enum Kind {
     Primary,
     Secondary,
-    /// Work in progress: full contrast, not clickable.
+    /// Work in progress (checking): neutral, not clickable.
     Busy,
 }
 
@@ -1136,11 +1239,12 @@ fn button_for(ui: &mut Ui, text: &str, name: &str, icon: Option<Icon>, kind: Kin
     let p = pal(ui);
     let enabled = enabled && kind != Kind::Busy;
     let dim = kind != Kind::Busy && !enabled;
-    let fade = |c: Color32| if dim { c.gamma_multiply(0.45) } else { c };
+    let amount = if ui.visuals().dark_mode { 0.45 } else { 0.6 };
+    let fade = |c: Color32| if dim { c.gamma_multiply(amount) } else { c };
     let fg = fade(match kind {
         Kind::Primary => p.on_accent,
         Kind::Secondary => p.text,
-        Kind::Busy => p.accent_fg,
+        Kind::Busy => p.dim,
     });
     let weight = if kind == Kind::Secondary { MEDIUM } else { SEMIBOLD };
     let galley = ui.painter().layout_no_wrap(text.to_string(), font(14.0, weight), fg);
@@ -1153,14 +1257,16 @@ fn button_for(ui: &mut Ui, text: &str, name: &str, icon: Option<Icon>, kind: Kin
         vec2(galley.size().x + icon_w + pad.x * 2.0, (galley.size().y + pad.y * 2.0).max(34.0))
     };
     let (rect, response) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
+    // Work in progress is a status, not a dimmed button.
+    let role = if kind == Kind::Busy { egui::Role::Label } else { egui::Role::Button };
+    response.widget_info(|| egui::WidgetInfo::labeled(role, enabled || kind == Kind::Busy, name));
     if ui.is_rect_visible(rect) {
         let hovered = enabled && response.hovered();
         let pressed = enabled && response.is_pointer_button_down_on();
         let (mut fill, stroke) = match kind {
             Kind::Primary => (if hovered { p.accent_hover } else { p.accent }, Stroke::NONE),
             Kind::Secondary => (if hovered { p.card_hover } else { p.chip }, Stroke::new(1.0, if hovered { p.faint } else { p.btn_border })),
-            Kind::Busy => (p.accent.gamma_multiply(0.14), Stroke::new(1.0, p.accent.gamma_multiply(0.45))),
+            Kind::Busy => (p.chip, Stroke::new(1.0, p.border)),
         };
         if pressed {
             fill = fill.gamma_multiply(0.85);
@@ -1221,7 +1327,7 @@ fn section_header(ui: &mut Ui, title: &str, n: usize, hint: &str, hint_color: Co
     ui.horizontal(|ui| {
         ui.label(RichText::new(title).font(font(13.5, SEMIBOLD)).color(p.dim));
         if n > 1 {
-            count_badge(ui, n, p.chip, p.dim, &plural(n, "app"));
+            count_badge(ui, n, p.border, p.dim, &plural(n, "app"));
         }
     });
     if !hint.is_empty() {
@@ -1231,7 +1337,7 @@ fn section_header(ui: &mut Ui, title: &str, n: usize, hint: &str, hint_color: Co
 }
 
 /// "Up to date" as a full-width bar that opens and closes the list.
-fn collapsible_header(ui: &mut Ui, n: usize, open: bool) -> Response {
+fn collapsible_header(ui: &mut Ui, title: &str, n: usize, open: bool) -> Response {
     let p = pal(ui);
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
     let label = format!("{} the {} that {} up to date", if open { "Hide" } else { "Show" }, plural(n, "app"), if n == 1 { "is" } else { "are" });
@@ -1252,7 +1358,7 @@ fn collapsible_header(ui: &mut Ui, n: usize, open: bool) -> Response {
     painter.circle_filled(c, 12.0, p.ok.gamma_multiply(0.18));
     paint_icon(ui, Rect::from_center_size(c, Vec2::splat(12.0)), Icon::Check, p.ok, 1.8);
     let painter = ui.painter();
-    let t = painter.layout_no_wrap("Up to date".into(), font(15.0, SEMIBOLD), p.text);
+    let t = painter.layout_no_wrap(title.into(), font(15.0, SEMIBOLD), p.text);
     let tx = rect.left() + 52.0;
     let tw = t.size().x;
     painter.galley(pos2(tx, rect.center().y - t.size().y / 2.0), t, p.text);
@@ -1359,10 +1465,15 @@ fn version_ui(ui: &mut Ui, row: &Row, narrow: bool, done: bool, room: f32) {
                 job.append("→", 7.0, fmt(13.0, "", p.dim));
                 job.append(&b, 7.0, fmt(13.0, SEMIBOLD, p.accent_fg));
             } else {
-                // "→ new", without the start both share, cut at the end so what changed stays visible.
+                // "New 1.2.3", without the start both share, cut at the end so what changed stays visible.
                 let (_, b) = strip_common(installed, latest);
-                job.append("→", 0.0, fmt(13.0, "", p.dim));
-                job.append(&elide(&b, chars(40.0, 1.0)), 6.0, fmt(13.0, SEMIBOLD, p.accent_fg));
+                // "New" only when the whole version still fits beside it; the amber pill says it otherwise.
+                if b.chars().count() <= chars(54.0, 1.0) {
+                    job.append("New", 0.0, fmt(12.5, "", p.dim));
+                    job.append(&b, 6.0, fmt(13.0, SEMIBOLD, p.accent_fg));
+                } else {
+                    job.append(&elide(&b, chars(24.0, 1.0)), 0.0, fmt(13.0, SEMIBOLD, p.accent_fg));
+                }
             }
             full = format!("Installed: {}\nLatest: {}", or_unknown(installed), or_unknown(latest));
             let fill = p.accent.gamma_multiply(if ui.visuals().dark_mode { 0.12 } else { 0.14 });
@@ -1414,8 +1525,10 @@ fn strip_common(a: &str, b: &str) -> (String, String) {
 /// The reason an update failed, in plain words. The full output stays in the log.
 fn failure_reason(output: &str) -> &'static str {
     let o = output.to_lowercase();
-    if o.contains("curl: (22)") || o.contains(" 404") {
+    if ["error: 404", "error: 410", "404 not found", "410 gone"].iter().any(|s| o.contains(s)) {
         "the download link is broken"
+    } else if o.contains("curl: (22)") || o.contains("403 forbidden") {
+        "the server refused the download"
     } else if ["curl: (6)", "curl: (7)", "could not resolve", "unreachable", "timed out"].iter().any(|s| o.contains(s)) {
         "couldn't reach the server"
     } else if o.contains("permission denied") {
@@ -1526,11 +1639,8 @@ fn error_banner(ui: &mut Ui, msg: &str) -> bool {
         .inner_margin(Margin::symmetric(14, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            // No icon of its own: the header's red tile already says something is wrong.
             ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-                ui.painter().circle_filled(rect.center(), 15.0, p.err);
-                paint_icon(ui, Rect::from_center_size(rect.center(), Vec2::splat(14.0)), Icon::Alert, p.on_status, 2.2);
-                ui.add_space(4.0);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     // Plain words first, with the line number when the message has one.
