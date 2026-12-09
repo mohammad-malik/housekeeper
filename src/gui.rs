@@ -1899,8 +1899,9 @@ impl eframe::App for Gui {
         if refresh && !self.checking && !self.busy() {
             self.check_again(&ctx);
         }
-        // Escape closes the form, then leaves "Manage apps".
-        if self.view == View::Manage && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        // Escape closes the form, then leaves "Manage apps" (not while typing in a field).
+        let typing = ctx.memory(|m| m.focused().is_some());
+        if self.view == View::Manage && !typing && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.form.take().is_none() {
                 self.view = View::Updates;
             }

@@ -331,7 +331,7 @@ pub fn appimage(path: &Path) -> Option<PathBuf> {
     appimage_in(&cache_dir().join("icons"), path, crate::appimage::icon)
 }
 
-fn appimage_in(dir: &Path, path: &Path, extract: impl FnOnce(&Path) -> Option<Vec<u8>>) -> Option<PathBuf> {
+fn appimage_in(dir: &Path, path: &Path, extract: impl FnOnce(&Path) -> Result<Option<Vec<u8>>, String>) -> Option<PathBuf> {
     let key = cache_key(path)?;
     for ext in ["png", "svg"] {
         let p = dir.join(format!("{key}.{ext}"));
@@ -344,7 +344,9 @@ fn appimage_in(dir: &Path, path: &Path, extract: impl FnOnce(&Path) -> Option<Ve
         return None;
     }
     std::fs::create_dir_all(dir).ok()?;
-    let saved = extract(path).and_then(|data| {
+    // Couldn't read the AppImage this time (7z missing or slow): try again next check.
+    let found = extract(path).ok()?;
+    let saved = found.and_then(|data| {
         let (bytes, ext) = prepare(data)?;
         let dest = dir.join(format!("{key}.{ext}"));
         // Written aside and renamed: two checks at once never see half a file.
@@ -413,18 +415,20 @@ mod tests {
         let app = dir.join("App.AppImage");
         std::fs::write(&app, b"v1").unwrap();
         let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".to_vec();
-        let first = appimage_in(&dir.join("icons"), &app, |_| Some(svg.clone())).unwrap();
+        let first = appimage_in(&dir.join("icons"), &app, |_| Ok(Some(svg.clone()))).unwrap();
         assert_eq!(first.extension().unwrap(), "svg");
         // Cached: no second extraction while the file is unchanged.
         let again = appimage_in(&dir.join("icons"), &app, |_| panic!("extracted twice"));
         assert_eq!(again.as_deref(), Some(first.as_path()));
         // A replaced file gets a fresh look; one with no icon is remembered as such.
         std::fs::write(&app, b"version two").unwrap();
-        assert_eq!(appimage_in(&dir.join("icons"), &app, |_| None), None);
+        assert_eq!(appimage_in(&dir.join("icons"), &app, |_| Err("7z took longer than 60s".into())), None);
+        assert_eq!(std::fs::read_dir(dir.join("icons")).unwrap().count(), 1, "a failed read isn't remembered");
+        assert_eq!(appimage_in(&dir.join("icons"), &app, |_| Ok(None)), None);
         assert_eq!(appimage_in(&dir.join("icons"), &app, |_| panic!("searched twice")), None);
         // Not an image at all.
         std::fs::write(&app, b"version three!").unwrap();
-        assert_eq!(appimage_in(&dir.join("icons"), &app, |_| Some(b"MZ".to_vec())), None);
+        assert_eq!(appimage_in(&dir.join("icons"), &app, |_| Ok(Some(b"MZ".to_vec()))), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

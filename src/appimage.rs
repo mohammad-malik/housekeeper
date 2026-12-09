@@ -193,12 +193,13 @@ fn resolve(dir: &str, target: &str) -> Option<String> {
 
 /// The AppImage's icon file, without running it: `.DirIcon` (usually a link to the real icon),
 /// else the top-level icon its .desktop file names, else any top-level PNG or SVG.
-pub fn icon(path: &Path) -> Option<Vec<u8>> {
-    let listing = list(path).ok()?;
+/// `Err` when the AppImage couldn't be read at all (no 7z, a timeout, a damaged file).
+pub fn icon(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let listing = list(path)?;
     let files = entries(&listing);
     let top = |e: &&Entry| !e.path.contains('/');
     if let Some(data) = read_following(path, &files, ".DirIcon") {
-        return Some(data);
+        return Ok(Some(data));
     }
     let named = files
         .iter()
@@ -211,7 +212,7 @@ pub fn icon(path: &Path) -> Option<Vec<u8>> {
         candidates.extend([format!("{n}.png"), format!("{n}.svg"), n]);
     }
     candidates.extend(files.iter().filter(top).map(|e| e.path).filter(|p| p.ends_with(".png") || p.ends_with(".svg")).map(str::to_string));
-    candidates.iter().find_map(|c| read_following(path, &files, c))
+    Ok(candidates.iter().find_map(|c| read_following(path, &files, c)))
 }
 
 /// `Name` and `X-AppImage-Version` from the `[Desktop Entry]` group of a .desktop file.

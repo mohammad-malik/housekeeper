@@ -153,6 +153,8 @@ pub fn collect(cfg: &Config, distrobox: bool) -> Vec<Row> {
     rows.extend(state_error);
     rows.retain(|r| !ignore.contains(&r.name.to_lowercase()));
     unique_names(&mut rows);
+    // Names made unique ("Firefox (user)") can be ignored too, as the window shows them.
+    rows.retain(|r| !ignore.contains(&r.name.to_lowercase()));
     rows.sort_by(|a, b| a.status.cmp(&b.status).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     rows
 }
