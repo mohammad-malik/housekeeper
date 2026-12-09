@@ -1,0 +1,123 @@
+//! One result line per app.
+
+use serde::Serialize;
+use std::cmp::Ordering;
+
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Update,
+    NotInstalled,
+    Unknown,
+    NoSource,
+    Error,
+    UpToDate,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Row {
+    pub name: String,
+    /// Where the app came from: flatpak, appimage, brew, rpm, system...
+    pub kind: String,
+    pub installed: Option<String>,
+    pub latest: Option<String>,
+    pub status: Status,
+    /// A command or link that applies the update.
+    pub fix: Option<String>,
+    pub note: Option<String>,
+}
+
+impl Row {
+    pub fn new(name: impl Into<String>, kind: impl Into<String>) -> Row {
+        Row {
+            name: name.into(),
+            kind: kind.into(),
+            installed: None,
+            latest: None,
+            status: Status::Unknown,
+            fix: None,
+            note: None,
+        }
+    }
+
+    pub fn error(name: impl Into<String>, kind: impl Into<String>, msg: impl Into<String>) -> Row {
+        let mut r = Row::new(name, kind);
+        r.status = Status::Error;
+        r.note = Some(msg.into());
+        r
+    }
+
+    /// Set installed and latest versions and work out the status.
+    /// With `exact`, any difference counts as an update (for build IDs with hashes).
+    pub fn versions(mut self, installed: &str, latest: &str, exact: bool) -> Row {
+        self.installed = Some(crate::util::clean(installed));
+        self.latest = Some(crate::util::clean(latest));
+        self.status = if exact {
+            if installed.trim() == latest.trim() { Status::UpToDate } else { Status::Update }
+        } else {
+            match crate::util::compare(installed, latest) {
+                Some(Ordering::Less) => Status::Update,
+                Some(_) => Status::UpToDate,
+                None => Status::Update, // formats differ: flag it rather than hide it
+            }
+        };
+        self
+    }
+
+    pub fn fix(mut self, fix: impl Into<String>) -> Row {
+        self.fix = Some(fix.into());
+        self
+    }
+
+    pub fn note(mut self, note: impl Into<String>) -> Row {
+        self.note = Some(note.into());
+        self
+    }
+
+    /// What a button for this row should do, worked out from its fix text.
+    pub fn action(&self) -> Action {
+        let Some(fix) = self.fix.as_deref().map(str::trim) else { return Action::None };
+        let url = fix.split_whitespace().find(|w| w.starts_with("https://")).map(|u| u.trim_end_matches(['.', ',']));
+        let prose = fix.starts_with(|c: char| c.is_ascii_uppercase());
+        if fix.starts_with("https://") || prose {
+            return url.map(|u| Action::Open(u.to_string())).unwrap_or(Action::None);
+        }
+        if fix.contains("sudo ") || fix.starts_with("ujust") || fix.starts_with("distrobox") {
+            return Action::Terminal(fix.to_string());
+        }
+        Action::Run(fix.to_string())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    /// Run in the background (no password needed).
+    Run(String),
+    /// Needs a password or confirmation: run in a terminal window.
+    Terminal(String),
+    /// Open a download page.
+    Open(String),
+    None,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_fix(f: &str) -> Action {
+        Row::new("x", "y").fix(f).action()
+    }
+
+    #[test]
+    fn picks_actions() {
+        assert_eq!(with_fix("upcheck get demomusic"), Action::Run("upcheck get demomusic".into()));
+        assert_eq!(with_fix("flatpak update --user -y a.b"), Action::Run("flatpak update --user -y a.b".into()));
+        assert_eq!(with_fix("ujust update"), Action::Terminal("ujust update".into()));
+        assert!(matches!(with_fix("sudo rpm-ostree update --install x"), Action::Terminal(_)));
+        assert_eq!(
+            with_fix("Re-run the Nightly installer: https://github.com/a/b"),
+            Action::Open("https://github.com/a/b".into())
+        );
+        assert_eq!(with_fix("Open the app. If it doesn't, download: https://x.y/z."), Action::Open("https://x.y/z".into()));
+    }
+}

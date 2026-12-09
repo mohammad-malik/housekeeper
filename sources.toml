@@ -1,0 +1,34 @@
+# upcheck sources
+#
+# upcheck already checks these by itself:
+#   - Flatpak apps (Flathub and other remotes)
+#   - the system image (rpm-ostree / Bazzite)
+#   - Homebrew
+#   - AppImages in `appimage_dirs` that carry their own update info
+#
+# List here the apps it can't work out alone: apps that don't auto-update,
+# came from a file, or update from a custom website.
+#
+# Each [[app]] needs:
+#   name = "..."
+#   one or more "where is it installed" keys (the first found is used; none = not installed):
+#     installed_flatpak  = "com.example.App"        # version from `flatpak info`
+#     installed_appimage = "~/Applications/x.AppImage"
+#     installed_rpm      = "package-name"
+#     installed_file     = "~/path/to/version-file"
+#     installed_version  = "1.2.3"                  # fixed value
+#     version_in = "usr/bin/app"   # with installed_appimage: look for the latest version string in this file
+#   one "where do new versions come from" key:
+#     github    = "owner/repo"                      # latest GitHub release
+#     json_url  = "https://..."  + json_pointer = "/path/to/version"
+#     rpm_repo  = "https://.../$basearch"  (+ rpm_name if it differs from installed_rpm)
+#   optional:
+#     asset = "x86_64.flatpak"   # lets `upcheck get <name>` download and install it from GitHub
+#     exact = true               # any difference counts as an update (build IDs with hashes)
+#     fix   = "command"          # what to run to update
+#     note  = "text"
+
+appimage_dirs = ["~/Applications"]
+
+# Names or Flatpak IDs to leave out of the report.
+ignore = []
