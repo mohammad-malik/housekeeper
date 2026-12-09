@@ -231,13 +231,13 @@ fn report(rows: &[Row], all: bool, p: &Paint) -> String {
     };
 
     let updates = pick(Status::Update);
-    let (failed, unknown) = (pick(Status::Error).len(), pick(Status::Unknown).len());
+    let (failed, unknown, sourceless) = (pick(Status::Error).len(), pick(Status::Unknown).len(), pick(Status::NoSource).len());
     if !updates.is_empty() {
         out.push(p.yellow(&p.bold(&format!("Updates available ({})", updates.len()))));
         for r in &updates {
             line(&mut out, r, format!("{} → {}", v(&r.installed), p.bold(&v(&r.latest))));
         }
-    } else if failed + unknown > 0 {
+    } else if failed + unknown + sourceless > 0 {
         let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
         let mut gaps = vec![];
         if failed > 0 {
@@ -246,7 +246,14 @@ fn report(rows: &[Row], all: bool, p: &Paint) -> String {
         if unknown > 0 {
             gaps.push(plural(unknown, "app has an unknown version", "apps have an unknown version"));
         }
-        out.push(p.yellow(&p.bold(&format!("No updates found, but {} (see below).", gaps.join(" and ")))));
+        if sourceless > 0 {
+            gaps.push(plural(sourceless, "app has no update source", "apps have no update source"));
+        }
+        let gaps = match gaps.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            _ => gaps.join(""),
+        };
+        out.push(p.yellow(&p.bold(&format!("No updates found, but {gaps} (see below)."))));
     } else {
         out.push(p.green(&p.bold("Everything is up to date.")));
     }
@@ -736,5 +743,9 @@ mod tests {
         let p = Paint(false);
         let text = report(&[row("A", Status::UpToDate), row("B", Status::Unknown), row("C", Status::Error)], false, &p);
         assert!(text.starts_with("No updates found, but 1 check failed and 1 app has an unknown version"));
+        let text = report(&[row("A", Status::UpToDate), row("B", Status::NoSource)], false, &p);
+        assert!(text.starts_with("No updates found, but 1 app has no update source"));
+        let all = [row("B", Status::Unknown), row("C", Status::Error), row("D", Status::NoSource)];
+        assert!(report(&all, false, &p).starts_with("No updates found, but 1 check failed, 1 app has an unknown version and 1 app has no update source"));
     }
 }
