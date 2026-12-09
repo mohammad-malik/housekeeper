@@ -60,6 +60,8 @@ struct Pal {
     accent_hover: Color32,
     /// Text drawn on `accent`.
     on_accent: Color32,
+    /// Icons drawn on the bright ok/err tiles.
+    on_status: Color32,
     /// Accent used as text on cards (darker in light mode for contrast).
     accent_fg: Color32,
     ok: Color32,
@@ -82,10 +84,11 @@ const DARK: Pal = Pal {
     chip: hex(0x30353d),
     text: hex(0xe9ebee),
     dim: hex(0xa7aeb8),
-    faint: hex(0x7f8792),
+    faint: hex(0x8e96a1),
     accent: hex(0xf5a524),
     accent_hover: hex(0xf8b84e),
     on_accent: hex(0x241700),
+    on_status: hex(0x111418),
     accent_fg: hex(0xf7b54c),
     ok: hex(0x4fc98e),
     err: hex(0xf47067),
@@ -103,10 +106,11 @@ const LIGHT: Pal = Pal {
     chip: hex(0xeef0f3),
     text: hex(0x1b1f24),
     dim: hex(0x56606c),
-    faint: hex(0x7a838e),
+    faint: hex(0x646c76),
     accent: hex(0xf59e0b),
     accent_hover: hex(0xf7ae32),
     on_accent: hex(0x241700),
+    on_status: hex(0xffffff),
     accent_fg: hex(0xb45309),
     ok: hex(0x15803d),
     err: hex(0xc62828),
@@ -209,15 +213,24 @@ fn setup_style(ctx: &egui::Context) {
 
 enum Msg {
     Checked(Result<Vec<Row>, String>),
+    JobStarted { name: String },
     JobDone { name: String, ok: bool, output: String },
 }
 
 #[derive(Clone, PartialEq)]
 enum Job {
+    Queued,
     Running,
     Done,
-    Failed,
+    /// Holds the last line of output, shown under the row.
+    Failed(String),
     Launched,
+}
+
+impl Job {
+    fn active(&self) -> bool {
+        matches!(self, Job::Queued | Job::Running)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -239,10 +252,15 @@ struct Gui {
     containers: bool,
     show_ok: bool,
     jobs: HashMap<String, Job>,
+    /// Jobs finished and started in the current batch, for "2 of 5".
+    batch: (usize, usize),
     log: Vec<(LogKind, String)>,
     log_open: bool,
+    /// Scroll the log to this app's entry on the next frame.
+    log_focus: Option<String>,
     checked_at: Option<String>,
-    /// `UPCHECK_GUI_DEMO=1` (or `=states`, `=checking`, `=error`): fake rows and jobs. Nothing is run or installed.
+    /// `UPCHECK_GUI_DEMO=1` (or `=states`, `=log`, `=checking`, `=error`, `=clean`): fake rows and jobs.
+    /// Nothing is run or installed.
     demo: Option<String>,
     /// `UPCHECK_GUI_SHOT=file.ppm`: save the window to a file once the check is done, then quit.
     shot: Option<String>,
@@ -262,8 +280,10 @@ impl Gui {
             containers: false,
             show_ok: false,
             jobs: HashMap::new(),
+            batch: (0, 0),
             log: vec![],
             log_open: false,
+            log_focus: None,
             checked_at: None,
             demo: std::env::var("UPCHECK_GUI_DEMO").ok().filter(|v| !v.is_empty() && v != "0"),
             shot: std::env::var("UPCHECK_GUI_SHOT").ok().filter(|v| !v.is_empty()),
@@ -294,14 +314,26 @@ impl Gui {
         });
     }
 
+    /// "Check again" from the user: also forget finished, failed and terminal states.
+    fn check_again(&mut self, ctx: &egui::Context) {
+        self.jobs.retain(|_, j| j.active());
+        self.start_check(ctx);
+    }
+
     /// Run background actions one after another, then check again.
     fn start_jobs(&mut self, ctx: &egui::Context, items: Vec<(String, String)>) {
+        if !self.jobs.values().any(Job::active) {
+            self.batch = (0, 0);
+        }
+        self.batch.1 += items.len();
         for (name, _) in &items {
-            self.jobs.insert(name.clone(), Job::Running);
+            self.jobs.insert(name.clone(), Job::Queued);
         }
         let (tx, ctx, demo) = (self.tx.clone(), ctx.clone(), self.demo.is_some());
         std::thread::spawn(move || {
             for (name, cmd) in items {
+                let _ = tx.send(Msg::JobStarted { name: name.clone() });
+                ctx.request_repaint();
                 let (ok, output) = if demo { demo::job(&name) } else { run_shell(&cmd) };
                 let _ = tx.send(Msg::JobDone { name, ok, output });
                 ctx.request_repaint();
@@ -317,12 +349,19 @@ impl Gui {
                     self.checking = false;
                     match result {
                         Ok(rows) => {
+                            // Keep running jobs, and failures or terminal hand-offs for apps that still need it.
+                            self.jobs.retain(|name, j| match j {
+                                Job::Queued | Job::Running => true,
+                                Job::Failed(_) | Job::Launched => {
+                                    rows.iter().any(|r| &r.name == name && matches!(r.status, Status::Update | Status::NotInstalled))
+                                }
+                                Job::Done => false,
+                            });
                             self.rows = rows;
                             self.error = None;
                             self.checked_at = Some(now());
-                            self.jobs.retain(|_, j| *j == Job::Running);
                             if matches!(self.demo.as_deref(), Some("states" | "log")) && self.log.is_empty() {
-                                demo::preset(&mut self.jobs, &mut self.log);
+                                demo::preset(&mut self.jobs, &mut self.log, &mut self.batch);
                                 self.log_open = self.demo.as_deref() == Some("log");
                             }
                         }
@@ -332,15 +371,21 @@ impl Gui {
                         recheck = true;
                     }
                 }
+                Msg::JobStarted { name } => {
+                    self.jobs.insert(name, Job::Running);
+                }
                 Msg::JobDone { name, ok, output } => {
-                    let (kind, word) = if ok { (LogKind::Done, "updated") } else { (LogKind::Failed, "failed") };
+                    self.batch.0 += 1;
+                    let (kind, word) = if ok { (LogKind::Done, "updated") } else { (LogKind::Failed, "failed to update") };
                     self.log.push((kind, format!("{name} {word}")));
                     self.log.extend(output.lines().map(|l| (LogKind::Output, l.to_string())));
-                    if !ok {
-                        self.log_open = true;
-                    }
-                    self.jobs.insert(name, if ok { Job::Done } else { Job::Failed });
-                    if !self.jobs.values().any(|j| *j == Job::Running) {
+                    let job = if ok {
+                        Job::Done
+                    } else {
+                        Job::Failed(output.lines().last().unwrap_or("no output").trim().to_string())
+                    };
+                    self.jobs.insert(name, job);
+                    if !self.jobs.values().any(Job::active) {
                         recheck = true;
                     }
                 }
@@ -354,7 +399,8 @@ impl Gui {
     /// Debug: write the window to `UPCHECK_GUI_SHOT` (PPM) a moment after the first check, then exit.
     fn maybe_screenshot(&mut self, ctx: &egui::Context) {
         let delay: f64 = std::env::var("UPCHECK_GUI_SHOT_AFTER").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
-        let ready = (self.checked_at.is_some() || self.error.is_some() || self.demo.as_deref() == Some("checking")) && ctx.input(|i| i.time) > delay + 0.5;
+        let ready = (self.checked_at.is_some() || self.error.is_some() || self.demo.as_deref() == Some("checking"))
+            && ctx.input(|i| i.time) > delay + 0.5;
         if !ready {
             if self.shot.is_some() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(200));
@@ -375,8 +421,8 @@ impl Gui {
         }
     }
 
-    fn running(&self) -> usize {
-        self.jobs.values().filter(|j| **j == Job::Running).count()
+    fn busy(&self) -> bool {
+        self.jobs.values().any(Job::active)
     }
 
     // ── Header ────────────────────────────────────────────────────────────────
@@ -384,73 +430,97 @@ impl Gui {
     fn header(&mut self, ui: &mut Ui, background: &[(String, String)]) {
         let p = pal(ui);
         let ctx = ui.ctx().clone();
-        let updates = self.rows.iter().filter(|r| r.status == Status::Update).count();
+        let pending = self.rows.iter().filter(|r| r.status == Status::Update && self.jobs.get(&r.name) != Some(&Job::Done)).count();
+        let failed_checks = self.rows.iter().filter(|r| r.status == Status::Error).count();
         let first_check = self.checking && self.rows.is_empty() && self.error.is_none();
-        let running = self.running();
+        let busy = self.busy();
 
-        let (tile_fill, tile_icon) = if first_check {
-            (p.chip, Icon::Download)
+        // Tile, title and subtitle for the current state.
+        let (tile_fill, tile_icon, icon_color) = if first_check {
+            (p.chip, Icon::Download, p.dim)
         } else if self.error.is_some() {
-            (p.err, Icon::Alert)
-        } else if updates > 0 {
-            (p.accent, Icon::Download)
+            (p.err, Icon::Alert, p.on_status)
+        } else if pending > 0 {
+            (p.accent, Icon::Download, p.on_accent)
+        } else if failed_checks > 0 {
+            (p.chip, Icon::Check, p.dim)
         } else {
-            (p.ok, Icon::Check)
+            (p.ok, Icon::Check, p.on_status)
         };
         let title = if first_check {
             "Checking for updates…".to_string()
         } else if self.error.is_some() {
-            "The check didn't finish".to_string()
-        } else if updates == 0 {
-            "Everything is up to date".to_string()
+            "Couldn't check for updates".to_string()
+        } else if pending > 0 {
+            format!("Update{} available", if pending == 1 { "" } else { "s" })
+        } else if failed_checks > 0 {
+            "No updates found".to_string()
         } else {
-            format!("Update{} available", if updates == 1 { "" } else { "s" })
+            "Everything is up to date".to_string()
         };
         let total = self.rows.len();
-        let subtitle = if running > 0 {
-            format!("Updating {running} app{}…", if running == 1 { "" } else { "s" })
+        let t = self.checked_at.clone().unwrap_or_default();
+        let subtitle = if busy {
+            let current = self.jobs.iter().find(|(_, j)| **j == Job::Running).map(|(n, _)| n.clone()).unwrap_or_default();
+            let (done, all) = self.batch;
+            if all > 1 {
+                format!("Updating {current} ({} of {all})…", (done + 1).min(all))
+            } else {
+                format!("Updating {current}…")
+            }
         } else if self.checking && !first_check {
             "Checking again…".to_string()
         } else if first_check {
             "Looking at Flatpak, the system image, Homebrew, AppImages and tracked apps".to_string()
-        } else if let Some(t) = &self.checked_at {
-            format!("{total} apps checked at {t}")
+        } else if self.error.is_some() {
+            if self.checked_at.is_some() { format!("The list below is from the last check, at {t}") } else { "See the problem below".to_string() }
+        } else if pending == 0 && failed_checks == 0 {
+            format!("Last checked at {t}")
+        } else if failed_checks > 0 {
+            format!("{} of {} checked at {t}", total - failed_checks, plural(total, "app"))
         } else {
-            String::new()
+            format!("{} checked at {t}", plural(total, "app"))
         };
 
         ui.horizontal(|ui| {
-            // App tile.
             let (rect, _) = ui.allocate_exact_size(vec2(46.0, 46.0), Sense::hover());
             ui.painter().rect_filled(rect, 12.0, tile_fill);
-            let icon_color = if first_check { p.dim } else if updates > 0 && self.error.is_none() { p.on_accent } else { Color32::WHITE };
             paint_icon(ui, Rect::from_center_size(rect.center(), Vec2::splat(22.0)), tile_icon, icon_color, 2.2);
             ui.add_space(6.0);
 
             // Buttons on the right, title takes the rest.
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let can_update = !background.is_empty() && running == 0 && !self.checking;
                 let n = background.len();
-                if running > 0 {
-                    button(ui, "Updating…", Some(Icon::Spinner), Kind::Primary, false);
+                if busy {
+                    let (done, all) = self.batch;
+                    let label = if all > 1 { format!("Updating {} of {all}", (done + 1).min(all)) } else { "Updating…".to_string() };
+                    button(ui, &label, Some(Icon::Spinner), Kind::Busy, false);
                 } else if n > 0 {
-                    let label = if n == updates { "Update all".to_string() } else { format!("Update {n} app{}", if n == 1 { "" } else { "s" }) };
-                    let hover = if n == updates {
+                    let label = if n == pending { "Update all".to_string() } else { format!("Update {}", plural(n, "app")) };
+                    let hover = if n == pending {
                         "Runs every update in the background, one after another.".to_string()
                     } else {
-                        let rest = updates - n;
-                        format!(
-                            "Runs {n} update{} in the background. The other {rest} need a password or a download, so they keep their own buttons.",
-                            if n == 1 { "" } else { "s" }
-                        )
+                        let rest = pending - n;
+                        let others = if rest == 1 {
+                            "The other one needs a password or a download page, so it keeps its own button.".to_string()
+                        } else {
+                            format!("The other {rest} need a password or a download page, so they keep their own buttons.")
+                        };
+                        format!("Runs {} in the background. {others}", plural(n, "update"))
                     };
-                    if button(ui, &label, Some(Icon::Download), Kind::Primary, can_update).on_hover_text(hover).clicked() {
+                    let r = button(ui, &label, Some(Icon::Download), Kind::Primary, !self.checking);
+                    let r = if self.checking { r.on_hover_text("Available when the check finishes.") } else { r.on_hover_text(hover) };
+                    if r.clicked() {
                         self.start_jobs(&ctx, background.to_vec());
                     }
                 }
                 let (icon, label) = if self.checking { (Icon::Spinner, "Checking…") } else { (Icon::Refresh, "Check again") };
-                if button(ui, label, Some(icon), Kind::Secondary, !self.checking && running == 0).clicked() {
-                    self.start_check(&ctx);
+                // In a narrow window this button shrinks to its icon so the title keeps room.
+                let shown = if ui.available_width() < 640.0 { "" } else { label };
+                let r = button_for(ui, shown, label, Some(icon), Kind::Secondary, !self.checking && !busy);
+                let r = if busy { r.on_hover_text("Available when the updates finish.") } else { r.on_hover_text("Check every app again (F5)") };
+                if r.clicked() {
+                    self.check_again(&ctx);
                 }
                 ui.add_space(8.0);
 
@@ -458,8 +528,8 @@ impl Gui {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.horizontal(|ui| {
                         ui.add(egui::Label::new(RichText::new(title).font(font(21.0, SEMIBOLD)).color(p.text)).truncate());
-                        if updates > 0 && !first_check && self.error.is_none() {
-                            count_badge(ui, updates, p.accent, p.on_accent);
+                        if pending > 0 && !first_check && self.error.is_none() {
+                            count_badge(ui, pending, p.accent, p.on_accent);
                         }
                     });
                     ui.add(egui::Label::new(RichText::new(subtitle).size(13.0).color(p.dim)).truncate());
@@ -476,12 +546,17 @@ impl Gui {
                 self.start_check(&ctx);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let path = config::config_path().display().to_string();
-                if link_button(ui, "Edit tracked apps", p.link, true).on_hover_text(format!("Opens {path}")).clicked() && self.demo.is_none() {
-                    let _ = Command::new("xdg-open").arg(config::config_path()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+                if link_button(ui, "Edit tracked apps", p.link, true).on_hover_text(format!("Opens {}", config::config_path().display())).clicked() {
+                    self.open_config();
                 }
             });
         });
+    }
+
+    fn open_config(&self) {
+        if self.demo.is_none() {
+            let _ = Command::new("xdg-open").arg(config::config_path()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        }
     }
 
     // ── Body ──────────────────────────────────────────────────────────────────
@@ -490,12 +565,14 @@ impl Gui {
         let p = pal(ui);
         ui.add_space(14.0);
         if let Some(e) = self.error.clone() {
-            error_banner(ui, &e);
-            ui.add_space(8.0);
+            if error_banner(ui, &e) {
+                self.open_config();
+            }
+            ui.add_space(12.0);
         }
         if self.checking && self.rows.is_empty() {
             if self.error.is_none() {
-                empty_state(ui, Icon::Spinner, p.chip, p.dim, "", "This usually takes a few seconds.");
+                empty_state(ui, Icon::Spinner, p.chip, p.dim, "This usually takes a few seconds.");
             }
             return;
         }
@@ -506,8 +583,8 @@ impl Gui {
         let rows = self.rows.clone();
         let attention = rows.iter().any(|r| r.status != Status::UpToDate);
         if !attention && self.error.is_none() {
-            let sub = format!("{} apps checked{}", rows.len(), self.checked_at.as_deref().map(|t| format!(" at {t}")).unwrap_or_default());
-            empty_state(ui, Icon::Check, p.ok, Color32::WHITE, "Everything is up to date", &sub);
+            let sub = if rows.len() == 1 { "Your app has the latest version.".to_string() } else { format!("All {} apps have the latest version.", rows.len()) };
+            empty_state(ui, Icon::Check, p.ok, p.on_status, &sub);
         }
 
         let sections = [
@@ -524,30 +601,35 @@ impl Gui {
                 continue;
             }
             if !first {
-                ui.add_space(14.0);
+                ui.add_space(16.0);
             }
             first = false;
             // When every row says the same thing (say, a rate limit), say it once.
             let shared = list.len() > 1 && list[0].note.is_some() && list.iter().all(|r| r.note == list[0].note);
+            let any_note = list.iter().any(|r| r.note.is_some());
             let (hint, hint_color) = match &list[0].note {
                 Some(n) if shared => (n.as_str(), if status == Status::Error { p.err } else { p.dim }),
+                _ if any_note => ("", p.dim),
                 _ => (hint, p.dim),
             };
-            section_header(ui, title, list.len(), hint, hint_color);
+            let count = if status == Status::Update { 0 } else { list.len() };
+            section_header(ui, title, count, hint, hint_color);
+            // Rows with nothing to do are drawn smaller.
+            let compact = status == Status::Error;
             for row in list {
-                self.row_ui(ui, row, false, !shared);
-                ui.add_space(6.0);
+                self.row_ui(ui, row, compact, !shared);
+                ui.add_space(if compact { 4.0 } else { 6.0 });
             }
         }
 
         let ok: Vec<&Row> = rows.iter().filter(|r| r.status == Status::UpToDate).collect();
         if !ok.is_empty() {
-            ui.add_space(if first { 4.0 } else { 14.0 });
-            if collapsible_header(ui, "Up to date", ok.len(), self.show_ok).clicked() {
+            ui.add_space(if first { 4.0 } else { 16.0 });
+            if collapsible_header(ui, ok.len(), self.show_ok).clicked() {
                 self.show_ok = !self.show_ok;
             }
             if self.show_ok {
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 for row in ok {
                     self.row_ui(ui, row, true, false);
                     ui.add_space(4.0);
@@ -559,7 +641,7 @@ impl Gui {
 
     fn row_ui(&mut self, ui: &mut Ui, row: &Row, compact: bool, show_note: bool) {
         let p = pal(ui);
-        let margin = if compact { Margin::symmetric(12, 8) } else { Margin::symmetric(14, 12) };
+        let margin = if compact { Margin::symmetric(12, 7) } else { Margin::symmetric(14, 12) };
         let mut card = egui::Frame::new()
             .fill(p.card)
             .stroke(Stroke::new(1.0, p.border))
@@ -570,37 +652,79 @@ impl Gui {
             let ui = &mut card.content_ui;
             ui.set_width(ui.available_width());
             let narrow = ui.available_width() < 560.0;
-            let badge = if compact { 28.0 } else { 38.0 };
+            let badge = if compact { 26.0 } else { 38.0 };
             ui.horizontal(|ui| {
                 kind_badge(ui, row, badge);
                 ui.add_space(4.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if !compact {
-                        self.action_ui(ui, row);
-                        ui.add_space(4.0);
+                        // A fixed slot keeps versions and buttons in straight columns.
+                        let (_, slot) = ui.allocate_space(vec2(178.0, badge));
+                        ui.scope_builder(UiBuilder::new().max_rect(slot).layout(Layout::right_to_left(Align::Center)), |ui| {
+                            self.action_ui(ui, row)
+                        });
+                        ui.add_space(6.0);
                     }
-                    version_chip(ui, row, narrow);
+                    version_ui(ui, row, narrow);
                     ui.add_space(4.0);
-                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        let size = if compact { 14.0 } else { 15.0 };
-                        ui.add(egui::Label::new(RichText::new(&row.name).font(font(size, MEDIUM)).color(p.text)).truncate());
-                        ui.add(egui::Label::new(RichText::new(kind_label(&row.kind)).size(12.0).color(p.dim)).truncate());
-                    });
+                    let name = RichText::new(&row.name).font(font(if compact { 14.0 } else { 15.0 }, MEDIUM)).color(p.text);
+                    let kind = RichText::new(kind_label(&row.kind)).size(12.0).color(p.dim);
+                    if compact {
+                        // One line: name, then where it came from.
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(name).truncate());
+                            ui.add(egui::Label::new(kind).truncate());
+                        });
+                    } else {
+                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.add(egui::Label::new(name).truncate());
+                            ui.add(egui::Label::new(kind).truncate());
+                        });
+                    }
                 });
             });
+            let indent = badge + 12.0;
             if let Some(note) = row.note.as_deref().filter(|_| show_note) {
                 let color = if row.status == Status::Error { p.err } else { p.dim };
                 ui.horizontal(|ui| {
-                    ui.add_space(badge + 12.0);
+                    ui.add_space(indent);
                     ui.add(egui::Label::new(RichText::new(note).size(12.5).color(color)).wrap());
                 });
+            }
+            match self.jobs.get(&row.name).cloned() {
+                Some(Job::Failed(msg)) => {
+                    ui.horizontal(|ui| {
+                        ui.add_space(indent);
+                        let w = (ui.available_width() - 80.0).max(40.0);
+                        ui.scope(|ui| {
+                            ui.set_max_width(w);
+                            ui.add(egui::Label::new(RichText::new(format!("Update failed: {msg}")).size(12.5).color(p.err)).truncate());
+                        });
+                        let label = if self.log_open { "Hide log" } else { "Show log" };
+                        let r = link_button(ui, label, p.link, false);
+                        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, format!("{label} for {}", row.name)));
+                        if r.clicked() {
+                            self.log_open = !self.log_open;
+                            if self.log_open {
+                                self.log_focus = Some(row.name.clone());
+                            }
+                        }
+                    });
+                }
+                Some(Job::Launched) => {
+                    ui.horizontal(|ui| {
+                        ui.add_space(indent);
+                        ui.label(RichText::new("Finish in the terminal, then press Check again.").size(12.5).color(p.dim));
+                    });
+                }
+                _ => {}
             }
         }
         let rect = card.content_ui.min_rect() + card.frame.inner_margin;
         if ui.rect_contains_pointer(rect) {
             card.frame.fill = p.card_hover;
-            card.frame.stroke = Stroke::new(1.0, p.faint.gamma_multiply(0.6));
+            card.frame.stroke = Stroke::new(1.0, p.faint.gamma_multiply(0.5));
         }
         card.end(ui);
     }
@@ -611,7 +735,13 @@ impl Gui {
         if matches!(row.status, Status::UpToDate | Status::Error) {
             return;
         }
-        match self.jobs.get(&row.name) {
+        let busy = self.busy();
+        let name = &row.name;
+        match self.jobs.get(name).cloned() {
+            Some(Job::Queued) => {
+                status_label(ui, Icon::Clock, p.dim, "Waiting…");
+                return;
+            }
             Some(Job::Running) => {
                 status_label(ui, Icon::Spinner, p.accent_fg, "Updating…");
                 return;
@@ -620,50 +750,52 @@ impl Gui {
                 status_label(ui, Icon::Check, p.ok, "Updated");
                 return;
             }
-            Some(Job::Failed) => {
-                if link_button(ui, "Show log", p.link, false).clicked() {
-                    self.log_open = true;
-                }
-                status_label(ui, Icon::Cross, p.err, "Failed");
-                return;
-            }
             Some(Job::Launched) => {
-                status_label(ui, Icon::Terminal, p.dim, "Opened in a terminal");
+                status_label(ui, Icon::Terminal, p.dim, "Opened in terminal");
                 return;
             }
-            None => {}
+            Some(Job::Failed(_)) | None => {}
         }
+        let failed = matches!(self.jobs.get(name), Some(Job::Failed(_)));
         let install = row.status == Status::NotInstalled;
         let verb = if install { "Install" } else { "Update" };
         let hover = row.fix.clone().unwrap_or_default();
-        let busy = self.running() > 0;
         match row.action() {
             Action::Run(cmd) => {
-                let icon = if install { Icon::Plus } else { Icon::Download };
-                let r = button(ui, verb, Some(icon), Kind::Secondary, !busy);
-                let r = if busy { r.on_disabled_hover_text("Wait for the current update to finish.") } else { r.on_hover_text(format!("Runs in the background:\n{hover}")) };
+                let (label, icon) = if failed {
+                    ("Retry", Icon::Refresh)
+                } else if install {
+                    ("Install", Icon::Plus)
+                } else {
+                    ("Update", Icon::Download)
+                };
+                let r = button_for(ui, label, &format!("{label} {name}"), Some(icon), Kind::Secondary, !busy);
+                let r = if busy { r.on_hover_text("Wait for the current update to finish.") } else { r.on_hover_text(format!("Runs in the background:\n{hover}")) };
                 if r.clicked() {
-                    self.start_jobs(ui.ctx(), vec![(row.name.clone(), with_self(&cmd))]);
+                    self.start_jobs(ui.ctx(), vec![(name.clone(), with_self(&cmd))]);
                 }
             }
             Action::Terminal(cmd) => {
-                let r = button(ui, &format!("{verb}…"), Some(Icon::Terminal), Kind::Secondary, true)
+                let label = format!("{verb} in terminal");
+                let r = button_for(ui, &label, &format!("{verb} {name} in a terminal"), Some(Icon::Terminal), Kind::Secondary, true)
                     .on_hover_text(format!("Opens a terminal, because this needs your password:\n{hover}"));
                 if r.clicked() {
                     let opened = if self.demo.is_some() { Ok(()) } else { open_terminal(&cmd) };
                     match opened {
                         Ok(()) => {
-                            self.jobs.insert(row.name.clone(), Job::Launched);
+                            self.jobs.insert(name.clone(), Job::Launched);
                         }
                         Err(e) => {
-                            self.log.push((LogKind::Failed, format!("{}: {e}", row.name)));
+                            self.log.push((LogKind::Failed, format!("{name}: {e}")));
                             self.log_open = true;
                         }
                     }
                 }
             }
             Action::Open(url) => {
-                if button(ui, "Open page", Some(Icon::External), Kind::Secondary, true).on_hover_text(&hover).clicked() && self.demo.is_none() {
+                let r = button_for(ui, "Open download page", &format!("Open the download page for {name}"), Some(Icon::External), Kind::Secondary, true)
+                    .on_hover_text(&hover);
+                if r.clicked() && self.demo.is_none() {
                     let _ = Command::new("xdg-open").arg(&url).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
                 }
             }
@@ -675,62 +807,77 @@ impl Gui {
 
     fn log_ui(&mut self, ui: &mut Ui) {
         let p = pal(ui);
-        let last = self.log.iter().rev().find(|(k, _)| *k != LogKind::Output).map(|(_, l)| l.clone()).unwrap_or_default();
-        let r = ui
-            .horizontal(|ui| {
-                let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
-                let chevron = Rect::from_center_size(pos2(rect.left() + 8.0, rect.center().y), Vec2::splat(12.0));
-                let color = if r.hovered() { p.text } else { p.dim };
-                paint_icon(ui, chevron, if self.log_open { Icon::ChevronDown } else { Icon::ChevronRight }, color, 1.6);
-                let painter = ui.painter();
-                let g = painter.layout_no_wrap("Activity".into(), font(13.5, MEDIUM), color);
-                let x = rect.left() + 22.0;
-                painter.galley(pos2(x, rect.center().y - g.size().y / 2.0), g.clone(), color);
-                if !self.log_open && !last.is_empty() {
-                    let max = rect.right() - x - g.size().x - 16.0;
-                    let mut job = LayoutJob::simple_singleline(last.clone(), font(12.5, ""), p.faint);
-                    job.wrap.max_width = max.max(0.0);
-                    job.wrap.max_rows = 1;
-                    job.wrap.break_anywhere = true;
-                    let t = painter.layout_job(job);
-                    painter.galley(pos2(x + g.size().x + 12.0, rect.center().y - t.size().y / 2.0), t, p.faint);
-                }
-                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, if self.log_open { "Hide activity" } else { "Show activity" }));
-                r.on_hover_cursor(CursorIcon::PointingHand)
-            })
-            .inner;
-        if r.clicked() {
+        let last = self.log.iter().rev().find(|(k, _)| *k != LogKind::Output).cloned();
+        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+        let label = if self.log_open { "Hide activity" } else { "Show activity" };
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+        let hovered = r.hovered();
+        if hovered {
+            ui.painter().rect_filled(rect, 6.0, p.card_hover);
+        }
+        if r.has_focus() {
+            ui.painter().rect_stroke(rect, 6.0, Stroke::new(2.0, p.link), StrokeKind::Inside);
+        }
+        let color = if hovered { p.text } else { p.dim };
+        let chevron = Rect::from_center_size(pos2(rect.left() + 12.0, rect.center().y), Vec2::splat(12.0));
+        paint_icon(ui, chevron, if self.log_open { Icon::ChevronDown } else { Icon::ChevronRight }, color, 1.6);
+        let painter = ui.painter();
+        let g = painter.layout_no_wrap("Activity".into(), font(13.5, MEDIUM), color);
+        let x = rect.left() + 26.0;
+        let gw = g.size().x;
+        painter.galley(pos2(x, rect.center().y - g.size().y / 2.0), g, color);
+        if !self.log_open {
+            if let Some((kind, text)) = last {
+                let c = if kind == LogKind::Failed { p.err } else { p.dim };
+                let mut job = LayoutJob::simple_singleline(text, font(12.5, ""), c);
+                job.wrap.max_width = (rect.right() - x - gw - 20.0).max(0.0);
+                job.wrap.max_rows = 1;
+                job.wrap.break_anywhere = true;
+                let t = painter.layout_job(job);
+                painter.galley(pos2(x + gw + 12.0, rect.center().y - t.size().y / 2.0), t, c);
+            }
+        }
+        if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
             self.log_open = !self.log_open;
         }
         if self.log_open {
+            ui.add_space(2.0);
+            let focus = self.log_focus.take();
             egui::Frame::new()
                 .fill(p.log_bg)
                 .stroke(Stroke::new(1.0, p.border))
                 .corner_radius(8.0)
-                .inner_margin(Margin::symmetric(12, 8))
+                .inner_margin(Margin { left: 12, right: 12, top: 10, bottom: 8 })
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    egui::ScrollArea::vertical().max_height(170.0).stick_to_bottom(true).auto_shrink([false, true]).show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        for (kind, line) in &self.log {
-                            match kind {
-                                LogKind::Done => {
-                                    ui.add_space(4.0);
-                                    status_label(ui, Icon::Check, p.ok, line);
-                                }
-                                LogKind::Failed => {
-                                    ui.add_space(4.0);
-                                    status_label(ui, Icon::Cross, p.err, line);
-                                }
-                                LogKind::Output => {
-                                    ui.horizontal(|ui| {
-                                        ui.add_space(26.0);
-                                        ui.add(egui::Label::new(RichText::new(line).monospace().color(p.dim)).wrap());
-                                    });
+                    egui::ScrollArea::vertical()
+                        .max_height(190.0)
+                        .min_scrolled_height(150.0)
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(focus.is_none())
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for (i, (kind, line)) in self.log.iter().enumerate() {
+                                match kind {
+                                    LogKind::Done | LogKind::Failed => {
+                                        if i > 0 {
+                                            ui.add_space(6.0);
+                                        }
+                                        let (icon, c) = if *kind == LogKind::Done { (Icon::Check, p.ok) } else { (Icon::Cross, p.err) };
+                                        let r = status_label(ui, icon, c, line);
+                                        if focus.as_deref().is_some_and(|n| line.starts_with(&format!("{n} "))) {
+                                            r.scroll_to_me(Some(Align::TOP));
+                                        }
+                                    }
+                                    LogKind::Output => {
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(22.0);
+                                            ui.add(egui::Label::new(RichText::new(line).monospace().color(p.dim)).wrap());
+                                        });
+                                    }
                                 }
                             }
-                        }
-                    });
+                        });
                 });
             ui.add_space(4.0);
         }
@@ -747,6 +894,12 @@ impl eframe::App for Gui {
         self.receive(&ctx);
         let p = pal(ui);
 
+        // F5 or Ctrl+R checks again.
+        let refresh = ctx.input(|i| i.key_pressed(egui::Key::F5) || (i.modifiers.command && i.key_pressed(egui::Key::R)));
+        if refresh && !self.checking && !self.busy() {
+            self.check_again(&ctx);
+        }
+
         let background: Vec<(String, String)> = self
             .rows
             .iter()
@@ -759,27 +912,36 @@ impl eframe::App for Gui {
 
         egui::Panel::top("header")
             .frame(egui::Frame::new().fill(p.header).inner_margin(Margin { left: 22, right: 22, top: 18, bottom: 12 }))
-            .show(ui, |ui| self.header(ui, &background));
+            .show(ui, |ui| centered(ui, |ui| self.header(ui, &background)));
 
         if !self.log.is_empty() {
             egui::Panel::bottom("log")
-                .frame(egui::Frame::new().fill(p.header).inner_margin(Margin { left: 18, right: 22, top: 6, bottom: 6 }))
-                .show(ui, |ui| self.log_ui(ui));
+                .frame(egui::Frame::new().fill(p.header).inner_margin(Margin { left: 22, right: 22, top: 6, bottom: 6 }))
+                .show(ui, |ui| centered(ui, |ui| self.log_ui(ui)));
         }
 
         self.maybe_screenshot(&ctx);
 
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                // Keep a readable line length on wide windows.
-                let full = ui.available_rect_before_wrap();
-                let width = (full.width() - 44.0).min(940.0);
-                let left = full.center().x - width / 2.0;
-                let rect = Rect::from_min_size(pos2(left, full.top()), vec2(width, full.height()));
-                ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| self.body(ui));
+                // Same 22 px gutter as the header; the scroll bar sits in it.
+                let full = ui.available_rect_before_wrap().shrink2(vec2(22.0, 0.0));
+                ui.scope_builder(UiBuilder::new().max_rect(full), |ui| centered(ui, |ui| self.body(ui)));
             });
         });
     }
+}
+
+/// Lay out `add` in a column no wider than 940 px, centred, so long lines stay readable.
+fn centered<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let full = ui.available_rect_before_wrap();
+    let width = full.width().min(940.0);
+    let rect = Rect::from_min_size(pos2(full.center().x - width / 2.0, full.top()), vec2(width, full.height()));
+    ui.scope_builder(UiBuilder::new().max_rect(rect), add).inner
+}
+
+fn plural(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
 }
 
 // ── Pieces ────────────────────────────────────────────────────────────────────
@@ -788,42 +950,63 @@ impl eframe::App for Gui {
 enum Kind {
     Primary,
     Secondary,
+    /// Work in progress: full contrast, not clickable.
+    Busy,
+}
+
+fn button(ui: &mut Ui, text: &str, icon: Option<Icon>, kind: Kind, enabled: bool) -> Response {
+    button_for(ui, text, text, icon, kind, enabled)
 }
 
 /// A rounded button with an optional icon. Primary is filled with the accent colour.
-fn button(ui: &mut Ui, text: &str, icon: Option<Icon>, kind: Kind, enabled: bool) -> Response {
+/// `name` is what screen readers hear, e.g. "Update Firefox" for a row's "Update".
+fn button_for(ui: &mut Ui, text: &str, name: &str, icon: Option<Icon>, kind: Kind, enabled: bool) -> Response {
     let p = pal(ui);
-    let fg = if kind == Kind::Primary { p.on_accent } else { p.text };
-    let galley = ui.painter().layout_no_wrap(text.to_string(), font(14.0, if kind == Kind::Primary { SEMIBOLD } else { MEDIUM }), fg);
-    let icon_w = if icon.is_some() { 22.0 } else { 0.0 };
+    let enabled = enabled && kind != Kind::Busy;
+    let dim = kind != Kind::Busy && !enabled;
+    let fade = |c: Color32| if dim { c.gamma_multiply(0.45) } else { c };
+    let fg = fade(match kind {
+        Kind::Primary => p.on_accent,
+        Kind::Secondary => p.text,
+        Kind::Busy => p.accent_fg,
+    });
+    let weight = if kind == Kind::Secondary { MEDIUM } else { SEMIBOLD };
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font(14.0, weight), fg);
+    let icon_only = text.is_empty() && icon.is_some();
+    let icon_w = if icon.is_some() && !icon_only { 22.0 } else { 0.0 };
     let pad = vec2(14.0, 7.0);
-    let size = vec2(galley.size().x + icon_w + pad.x * 2.0, (galley.size().y + pad.y * 2.0).max(34.0));
+    let size = if icon_only {
+        Vec2::splat(34.0)
+    } else {
+        vec2(galley.size().x + icon_w + pad.x * 2.0, (galley.size().y + pad.y * 2.0).max(34.0))
+    };
     let (rect, response) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, text));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
     if ui.is_rect_visible(rect) {
         let hovered = enabled && response.hovered();
         let pressed = enabled && response.is_pointer_button_down_on();
         let (mut fill, stroke) = match kind {
             Kind::Primary => (if hovered { p.accent_hover } else { p.accent }, Stroke::NONE),
             Kind::Secondary => (if hovered { p.card_hover } else { p.chip }, Stroke::new(1.0, if hovered { p.faint } else { p.border })),
+            Kind::Busy => (p.accent.gamma_multiply(0.14), Stroke::new(1.0, p.accent.gamma_multiply(0.45))),
         };
         if pressed {
             fill = fill.gamma_multiply(0.85);
         }
-        let alpha = if enabled { 1.0 } else { 0.5 };
+        let stroke = Stroke::new(stroke.width, fade(stroke.color));
         let painter = ui.painter();
-        painter.rect(rect, 8.0, fill.gamma_multiply(alpha), stroke, StrokeKind::Inside);
+        painter.rect(rect, 8.0, fade(fill), stroke, StrokeKind::Inside);
         if response.has_focus() {
             painter.rect_stroke(rect.expand(2.0), 10.0, Stroke::new(2.0, p.link), StrokeKind::Outside);
         }
         let mut x = rect.left() + pad.x;
         if let Some(icon) = icon {
-            let r = Rect::from_center_size(pos2(x + 8.0, rect.center().y), Vec2::splat(15.0));
-            paint_icon(ui, r, icon, fg.gamma_multiply(alpha), 1.7);
+            let at = if icon_only { rect.center() } else { pos2(x + 8.0, rect.center().y) };
+            let r = Rect::from_center_size(at, Vec2::splat(15.0));
+            paint_icon(ui, r, icon, fg, 1.7);
             x += icon_w;
         }
-        let painter = ui.painter();
-        painter.galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, fg.gamma_multiply(alpha));
+        ui.painter().galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, fg);
     }
     if enabled { response.on_hover_cursor(CursorIcon::PointingHand) } else { response }
 }
@@ -836,10 +1019,11 @@ fn link_button(ui: &mut Ui, text: &str, color: Color32, external: bool) -> Respo
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, text));
     let y = rect.center().y - galley.size().y / 2.0;
     let gw = galley.size().x;
+    let gh = galley.size().y;
     let painter = ui.painter();
     painter.galley(pos2(rect.left(), y), galley, color);
     if response.hovered() {
-        painter.line_segment([pos2(rect.left(), y + 17.0), pos2(rect.left() + gw, y + 17.0)], Stroke::new(1.0, color));
+        painter.line_segment([pos2(rect.left(), y + gh - 1.0), pos2(rect.left() + gw, y + gh - 1.0)], Stroke::new(1.0, color));
     }
     if response.has_focus() {
         painter.rect_stroke(rect.expand(2.0), 4.0, Stroke::new(2.0, color), StrokeKind::Outside);
@@ -858,41 +1042,56 @@ fn count_badge(ui: &mut Ui, n: usize, fill: Color32, fg: Color32) {
     ui.painter().galley(rect.center() - g.size() / 2.0, g, fg);
 }
 
+/// Section title, with a count when there is more than one row.
 fn section_header(ui: &mut Ui, title: &str, n: usize, hint: &str, hint_color: Color32) {
     let p = pal(ui);
     ui.horizontal(|ui| {
         ui.label(RichText::new(title).font(font(15.0, SEMIBOLD)).color(p.text));
-        count_badge(ui, n, p.chip, p.dim);
+        if n > 1 {
+            count_badge(ui, n, p.chip, p.dim);
+        }
     });
     if !hint.is_empty() {
-        ui.label(RichText::new(hint).size(12.5).color(hint_color));
+        ui.add(egui::Label::new(RichText::new(hint).size(12.5).color(hint_color)).wrap());
     }
     ui.add_space(4.0);
 }
 
-/// "Up to date (28)" as a full-width bar that opens and closes the list.
-fn collapsible_header(ui: &mut Ui, title: &str, n: usize, open: bool) -> Response {
+/// "Up to date" as a full-width bar that opens and closes the list.
+fn collapsible_header(ui: &mut Ui, n: usize, open: bool) -> Response {
     let p = pal(ui);
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
-    let label = format!("{} {title} apps ({n})", if open { "Hide" } else { "Show" });
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
+    let label = format!("{} the {} that are up to date", if open { "Hide" } else { "Show" }, plural(n, "app"));
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
     let hovered = response.hovered();
     let painter = ui.painter();
-    painter.rect(rect, 10.0, if hovered { p.card_hover } else { p.card }, Stroke::new(1.0, if hovered { p.faint.gamma_multiply(0.6) } else { p.border }), StrokeKind::Inside);
+    painter.rect(
+        rect,
+        10.0,
+        if hovered { p.card_hover } else { p.card },
+        Stroke::new(1.0, if hovered { p.faint.gamma_multiply(0.5) } else { p.border }),
+        StrokeKind::Inside,
+    );
     if response.has_focus() {
         painter.rect_stroke(rect.expand(2.0), 12.0, Stroke::new(2.0, p.link), StrokeKind::Outside);
     }
-    // Green check, title, count, and a chevron on the right.
-    let c = pos2(rect.left() + 26.0, rect.center().y);
-    painter.circle_filled(c, 11.0, p.ok.gamma_multiply(0.18));
+    let c = pos2(rect.left() + 28.0, rect.center().y);
+    painter.circle_filled(c, 12.0, p.ok.gamma_multiply(0.18));
     paint_icon(ui, Rect::from_center_size(c, Vec2::splat(12.0)), Icon::Check, p.ok, 1.8);
     let painter = ui.painter();
-    let t = painter.layout_no_wrap(format!("{n} apps are up to date"), font(14.0, MEDIUM), p.text);
-    painter.galley(pos2(rect.left() + 48.0, rect.center().y - t.size().y / 2.0), t, p.text);
-    let hint = painter.layout_no_wrap(if open { "Hide".into() } else { "Show".into() }, font(13.0, ""), p.dim);
-    let hx = rect.right() - 34.0 - hint.size().x;
+    let t = painter.layout_no_wrap("Up to date".into(), font(15.0, SEMIBOLD), p.text);
+    let tx = rect.left() + 52.0;
+    let tw = t.size().x;
+    painter.galley(pos2(tx, rect.center().y - t.size().y / 2.0), t, p.text);
+    // Count pill after the title.
+    let g = painter.layout_no_wrap(n.to_string(), font(13.0, SEMIBOLD), p.dim);
+    let pill = Rect::from_min_size(pos2(tx + tw + 8.0, rect.center().y - 11.0), vec2((g.size().x + 14.0).max(24.0), 22.0));
+    painter.rect_filled(pill, 11.0, p.chip);
+    painter.galley(pill.center() - g.size() / 2.0, g, p.dim);
+    let hint = painter.layout_no_wrap(if open { "Hide".into() } else { "Show".into() }, font(13.5, MEDIUM), p.dim);
+    let hx = rect.right() - 36.0 - hint.size().x;
     painter.galley(pos2(hx, rect.center().y - hint.size().y / 2.0), hint, p.dim);
-    let chev = Rect::from_center_size(pos2(rect.right() - 20.0, rect.center().y), Vec2::splat(12.0));
+    let chev = Rect::from_center_size(pos2(rect.right() - 22.0, rect.center().y), Vec2::splat(12.0));
     paint_icon(ui, chev, if open { Icon::ChevronDown } else { Icon::ChevronRight }, p.dim, 1.6);
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
@@ -960,46 +1159,79 @@ fn kind_label(kind: &str) -> String {
     out
 }
 
-/// installed → latest, in a pill. Long build IDs are shortened; hover shows them in full.
-fn version_chip(ui: &mut Ui, row: &Row, narrow: bool) {
+/// Versions next to the action: a tinted "installed → latest" pill for updates, plain text otherwise.
+/// Long build IDs drop the part both versions share; hover shows them in full.
+fn version_ui(ui: &mut Ui, row: &Row, narrow: bool) {
     let p = pal(ui);
     let installed = row.installed.as_deref().unwrap_or("");
     let latest = row.latest.as_deref().unwrap_or("");
     let max = if narrow { 12 } else { 18 };
-    let mut job = LayoutJob::default();
     let fmt = |size: f32, fam: &str, color: Color32| egui::TextFormat { font_id: font(size, fam), color, valign: Align::Center, ..Default::default() };
+    let mut job = LayoutJob::default();
+    let full;
     match row.status {
         Status::Update => {
+            let (a, b) = short_pair(installed, latest, max);
             if !narrow && !installed.is_empty() {
-                job.append(&elide(installed, max), 0.0, fmt(13.0, "", p.dim));
-                job.append("→", 7.0, fmt(13.0, "", p.faint));
-                job.append(&elide(latest, max), 7.0, fmt(13.0, SEMIBOLD, p.accent_fg));
+                job.append(&a, 0.0, fmt(13.0, "", p.dim));
+                job.append("→", 7.0, fmt(13.0, "", p.dim));
+                job.append(&b, 7.0, fmt(13.0, SEMIBOLD, p.accent_fg));
             } else {
-                job.append(&elide(latest, max), 0.0, fmt(13.0, SEMIBOLD, p.accent_fg));
+                job.append("→", 0.0, fmt(13.0, "", p.dim));
+                job.append(&b, 6.0, fmt(13.0, SEMIBOLD, p.accent_fg));
             }
+            full = format!("Installed: {}\nLatest: {}", or_unknown(installed), or_unknown(latest));
+            let fill = p.accent.gamma_multiply(if ui.visuals().dark_mode { 0.12 } else { 0.14 });
+            egui::Frame::new()
+                .fill(fill)
+                .corner_radius(13.0)
+                .inner_margin(Margin::symmetric(11, 5))
+                .show(ui, |ui| ui.add(egui::Label::new(job).selectable(false)))
+                .response
+                .on_hover_text(full);
+            return;
         }
         Status::NotInstalled | Status::Unknown if !latest.is_empty() => {
             job.append("Latest", 0.0, fmt(12.5, "", p.dim));
             job.append(&elide(latest, max), 6.0, fmt(13.0, SEMIBOLD, p.text));
+            full = format!("Latest: {latest}");
         }
         Status::UpToDate | Status::NoSource if !installed.is_empty() => {
             job.append(&elide(installed, max), 0.0, fmt(13.0, "", p.dim));
+            full = format!("Installed: {installed}");
         }
         _ => return,
     }
-    let full = match row.status {
-        Status::Update => format!("Installed: {}\nLatest: {}", or_unknown(installed), or_unknown(latest)),
-        Status::NotInstalled | Status::Unknown => format!("Latest: {latest}"),
-        _ => format!("Installed: {installed}"),
+    ui.add(egui::Label::new(job).selectable(false)).on_hover_text(full);
+}
+
+/// Shorten two long versions so the part that changed stays visible:
+/// "2026.12.07.1821-8ccc24e8" / "2026.12.08.1245-89e405e2b" → "…07.1821-8ccc24e8" / "…08.1245-89e405e2b".
+fn short_pair(a: &str, b: &str, max: usize) -> (String, String) {
+    if a.chars().count() <= max && b.chars().count() <= max {
+        return (a.to_string(), b.to_string());
+    }
+    let common = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
+    // Cut after the last separator inside the shared part, so we don't split a number.
+    let cut = a.chars().take(common).collect::<Vec<_>>().iter().rposition(|c| matches!(c, '.' | '-' | '+' | '_' | '~')).map(|i| i + 1).unwrap_or(0);
+    let trim = |s: &str| -> String {
+        let rest: String = s.chars().skip(cut).collect();
+        let rest = if cut >= 4 { format!("…{rest}") } else { s.to_string() };
+        elide_middle(&rest, max)
     };
-    let fill = if row.status == Status::Update { p.accent.gamma_multiply(if ui.visuals().dark_mode { 0.12 } else { 0.14 }) } else { p.chip };
-    egui::Frame::new()
-        .fill(fill)
-        .corner_radius(13.0)
-        .inner_margin(Margin::symmetric(11, 5))
-        .show(ui, |ui| ui.add(egui::Label::new(job).selectable(false)))
-        .response
-        .on_hover_text(full);
+    (trim(a), trim(b))
+}
+
+fn elide_middle(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    let head = (max - 1) / 2;
+    let tail = max - 1 - head;
+    let h: String = s.chars().take(head).collect();
+    let t: String = s.chars().skip(n - tail).collect();
+    format!("{h}…{t}")
 }
 
 fn or_unknown(s: &str) -> &str {
@@ -1016,7 +1248,7 @@ fn elide(s: &str, max: usize) -> String {
 }
 
 /// Icon then text, whichever way the surrounding layout runs.
-fn status_label(ui: &mut Ui, icon: Icon, color: Color32, text: &str) {
+fn status_label(ui: &mut Ui, icon: Icon, color: Color32, text: &str) -> Response {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let rtl = ui.layout().prefer_right_to_left();
@@ -1029,27 +1261,28 @@ fn status_label(ui: &mut Ui, icon: Icon, color: Color32, text: &str) {
         if !rtl {
             label(ui);
         }
-    });
+    })
+    .response
 }
 
-fn empty_state(ui: &mut Ui, icon: Icon, fill: Color32, fg: Color32, title: &str, sub: &str) {
+/// Big round icon with one line under it, for the checking and all-clear states.
+fn empty_state(ui: &mut Ui, icon: Icon, fill: Color32, fg: Color32, sub: &str) {
     let p = pal(ui);
     ui.add_space(36.0);
     ui.vertical_centered(|ui| {
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
         ui.painter().circle_filled(rect.center(), 32.0, fill);
         paint_icon(ui, Rect::from_center_size(rect.center(), Vec2::splat(28.0)), icon, fg, 3.0);
-        ui.add_space(12.0);
-        if !title.is_empty() {
-            ui.label(RichText::new(title).font(font(18.0, SEMIBOLD)).color(p.text));
-        }
-        ui.label(RichText::new(sub).size(13.5).color(p.dim));
+        ui.add_space(14.0);
+        ui.label(RichText::new(sub).size(14.5).color(p.dim));
     });
     ui.add_space(28.0);
 }
 
-fn error_banner(ui: &mut Ui, msg: &str) {
+/// The check itself failed (say, a broken sources.toml). Returns true when "Edit tracked apps" is pressed.
+fn error_banner(ui: &mut Ui, msg: &str) -> bool {
     let p = pal(ui);
+    let mut edit = false;
     egui::Frame::new()
         .fill(p.err_soft)
         .stroke(Stroke::new(1.0, p.err.gamma_multiply(0.5)))
@@ -1060,16 +1293,18 @@ fn error_banner(ui: &mut Ui, msg: &str) {
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
                 ui.painter().circle_filled(rect.center(), 15.0, p.err);
-                paint_icon(ui, Rect::from_center_size(rect.center(), Vec2::splat(14.0)), Icon::Alert, Color32::WHITE, 2.2);
+                paint_icon(ui, Rect::from_center_size(rect.center(), Vec2::splat(14.0)), Icon::Alert, p.on_status, 2.2);
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(RichText::new("upcheck couldn't run the check").font(font(14.5, SEMIBOLD)).color(p.text));
-                    ui.add(egui::Label::new(RichText::new(msg).size(13.0).color(p.dim)).wrap());
-                    ui.label(RichText::new("Fix it under “Edit tracked apps”, then press Check again.").size(12.5).color(p.dim));
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.add(egui::Label::new(RichText::new(msg).font(font(14.0, MEDIUM)).color(p.text)).wrap());
+                    ui.label(RichText::new("Fix it in your tracked apps file, then press Check again.").size(12.5).color(p.dim));
+                    ui.add_space(4.0);
+                    edit = button(ui, "Edit tracked apps", Some(Icon::External), Kind::Secondary, true).clicked();
                 });
             });
         });
+    edit
 }
 
 // ── Icons ─────────────────────────────────────────────────────────────────────
@@ -1084,6 +1319,7 @@ enum Icon {
     Check,
     Cross,
     Alert,
+    Clock,
     ChevronRight,
     ChevronDown,
     Spinner,
@@ -1139,6 +1375,10 @@ fn paint_icon(ui: &Ui, rect: Rect, icon: Icon, color: Color32, width: f32) {
         Icon::Alert => {
             line(vec![pt(0.0, -0.75), pt(0.0, 0.2)]);
             painter.circle_filled(pt(0.0, 0.68), width * 0.7, color);
+        }
+        Icon::Clock => {
+            line(arc(0.0, std::f32::consts::TAU, 0.85));
+            line(vec![pt(0.0, -0.5), pt(0.0, 0.0), pt(0.4, 0.25)]);
         }
         Icon::ChevronRight => line(vec![pt(-0.25, -0.6), pt(0.35, 0.0), pt(-0.25, 0.6)]),
         Icon::ChevronDown => line(vec![pt(-0.6, -0.25), pt(0.0, 0.35), pt(0.6, -0.25)]),
@@ -1260,14 +1500,16 @@ mod demo {
     }
 
     /// Show every job state at once, for screenshots.
-    pub fn preset(jobs: &mut HashMap<String, Job>, log: &mut Vec<(LogKind, String)>) {
+    pub fn preset(jobs: &mut HashMap<String, Job>, log: &mut Vec<(LogKind, String)>, batch: &mut (usize, usize)) {
         jobs.insert("Bazzite system image".into(), Job::Launched);
         jobs.insert("DemoMusic".into(), Job::Running);
+        jobs.insert("ARatherLongApplicationNameThatKeepsGoing".into(), Job::Queued);
         jobs.insert("Firefox".into(), Job::Done);
-        jobs.insert("Broken Example".into(), Job::Failed);
+        jobs.insert("Broken Example".into(), Job::Failed("curl: (22) The requested URL returned error: 404".into()));
+        *batch = (2, 4);
         log.push((LogKind::Done, "Firefox updated".into()));
         log.push((LogKind::Output, "Installed the new version of Firefox.".into()));
-        log.push((LogKind::Failed, "Broken Example failed".into()));
+        log.push((LogKind::Failed, "Broken Example failed to update".into()));
         log.push((LogKind::Output, "Downloading broken-example-1.1.0.AppImage".into()));
         log.push((LogKind::Output, "curl: (22) The requested URL returned error: 404".into()));
     }
