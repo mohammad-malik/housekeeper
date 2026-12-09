@@ -449,6 +449,23 @@ fn tab_keeps_the_add_form_in_view(cx: &mut TestAppContext) {
 
 
 #[gpui_kit::test]
+fn a_form_error_scrolls_into_view(cx: &mut TestAppContext) {
+    let (window, gui) = open_demo("1", Some(size(px(600.), px(440.))), cx);
+    with(&window, &gui, cx, |g, window, cx| {
+        g.set_page(Page::Manage, window, cx);
+        g.open_form(window, cx);
+    });
+    // Enter in the empty Name field: the entry is incomplete.
+    press(&window, "enter", cx);
+    gui.read_with(cx, |g, _| {
+        assert!(g.form.as_ref().is_some_and(|f| f.error.is_some()), "the form shows an error");
+        let list = g.scroll.bounds();
+        let part = g.row_bounds.borrow().get("form:actions").copied().expect("the action row was drawn");
+        assert!(part.bottom() <= list.bottom(), "the error and the buttons below it are in view");
+    });
+}
+
+#[gpui_kit::test]
 fn clicking_a_half_hidden_field_leaves_the_form_still(cx: &mut TestAppContext) {
     let (window, gui) = open_demo("1", Some(size(px(600.), px(440.))), cx);
     with(&window, &gui, cx, |g, window, cx| {

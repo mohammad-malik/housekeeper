@@ -812,6 +812,7 @@ impl Gui {
                 if let Some(f) = self.form.as_mut() {
                     f.error = Some(e);
                 }
+                self.reveal_form_error();
                 return;
             }
         };
@@ -831,8 +832,15 @@ impl Gui {
                 if let Some(f) = self.form.as_mut() {
                     f.error = Some(form_error(&e, &app.name));
                 }
+                self.reveal_form_error();
             }
         }
+    }
+
+    /// The form's error sits just above its buttons: scroll them into view, once the error is
+    /// drawn, so pressing Enter in a small window never seems to do nothing.
+    fn reveal_form_error(&mut self) {
+        self.reveal = Some(("form:actions".into(), 2));
     }
 
     /// Ask for an AppImage file in the desktop's own file dialog, without blocking the window.
