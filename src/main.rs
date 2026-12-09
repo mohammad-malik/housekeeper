@@ -3,6 +3,7 @@
 mod appimage;
 mod config;
 mod gui;
+mod icons;
 mod model;
 mod system;
 mod upstream;
@@ -103,13 +104,13 @@ pub fn collect(cfg: &Config, distrobox: bool) -> Vec<Row> {
 
     let (mut rows, restart_pending): (Vec<Row>, bool) = std::thread::scope(|s| {
         let mut jobs = vec![
-            ("Flatpak", s.spawn(|| system::flatpak(&claimed_flatpaks, &ignore))),
-            ("System image", s.spawn(system::rpm_ostree)),
-            ("Homebrew", s.spawn(system::brew)),
+            ("Flatpak", s.spawn(|| generic_icons(system::flatpak(&claimed_flatpaks, &ignore)))),
+            ("System image", s.spawn(|| generic_icons(system::rpm_ostree()))),
+            ("Homebrew", s.spawn(|| generic_icons(system::brew()))),
             ("AppImages", s.spawn(|| system::appimages(&dirs, &claimed_files, &ignore))),
         ];
         if distrobox {
-            jobs.push(("Distrobox", s.spawn(system::distrobox)));
+            jobs.push(("Distrobox", s.spawn(|| generic_icons(system::distrobox()))));
         }
         let pending = s.spawn(system::restart_pending);
         let ignored = |a: &&App| {
@@ -118,7 +119,11 @@ pub fn collect(cfg: &Config, distrobox: bool) -> Vec<Row> {
         };
         for app in cfg.app.iter().filter(|a| !ignored(a)) {
             let state = &state;
-            jobs.push((app.name.as_str(), s.spawn(move || vec![app.check(state)])));
+            jobs.push((app.name.as_str(), s.spawn(move || {
+                let mut row = app.check(state);
+                row.icon = icons::for_app(app);
+                vec![row]
+            })));
         }
         // A crashed check shows up as an error instead of silently vanishing.
         let rows = jobs
@@ -149,6 +154,14 @@ pub fn collect(cfg: &Config, distrobox: bool) -> Vec<Row> {
     rows.retain(|r| !ignore.contains(&r.name.to_lowercase()));
     unique_names(&mut rows);
     rows.sort_by(|a, b| a.status.cmp(&b.status).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    rows
+}
+
+/// A stand-in icon for rows that are not one app (the system image, runtimes, Homebrew, containers).
+fn generic_icons(mut rows: Vec<Row>) -> Vec<Row> {
+    for r in rows.iter_mut().filter(|r| r.icon.is_none()) {
+        r.icon = icons::generic(&r.kind);
+    }
     rows
 }
 

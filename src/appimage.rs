@@ -191,6 +191,29 @@ fn resolve(dir: &str, target: &str) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
+/// The AppImage's icon file, without running it: `.DirIcon` (usually a link to the real icon),
+/// else the top-level icon its .desktop file names, else any top-level PNG or SVG.
+pub fn icon(path: &Path) -> Option<Vec<u8>> {
+    let listing = list(path).ok()?;
+    let files = entries(&listing);
+    let top = |e: &&Entry| !e.path.contains('/');
+    if let Some(data) = read_following(path, &files, ".DirIcon") {
+        return Some(data);
+    }
+    let named = files
+        .iter()
+        .filter(top)
+        .find(|e| e.path.ends_with(".desktop"))
+        .and_then(|d| read_following(path, &files, d.path))
+        .and_then(|t| crate::icons::desktop_value(&String::from_utf8_lossy(&t), "Icon"));
+    let mut candidates: Vec<String> = vec![];
+    if let Some(n) = named {
+        candidates.extend([format!("{n}.png"), format!("{n}.svg"), n]);
+    }
+    candidates.extend(files.iter().filter(top).map(|e| e.path).filter(|p| p.ends_with(".png") || p.ends_with(".svg")).map(str::to_string));
+    candidates.iter().find_map(|c| read_following(path, &files, c))
+}
+
 /// `Name` and `X-AppImage-Version` from the `[Desktop Entry]` group of a .desktop file.
 fn desktop_fields(text: &str) -> (Option<String>, Option<String>) {
     let (mut name, mut version) = (None, None);

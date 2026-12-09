@@ -29,6 +29,9 @@ pub struct Row {
     /// its updates are real, but more may be waiting. Counts as a failed check in the summary.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub partial: bool,
+    /// The app's icon file (PNG or SVG), for the window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<std::path::PathBuf>,
 }
 
 impl Row {
@@ -42,6 +45,7 @@ impl Row {
             fix: None,
             note: None,
             partial: false,
+            icon: None,
         }
     }
 

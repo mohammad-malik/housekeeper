@@ -1,12 +1,13 @@
 //! The window version of upcheck: the same checks, with a button per app.
 
-use crate::config;
+use crate::config::{self, App};
 use crate::model::{Action, Row, Status};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Layout, Margin, Pos2, Rect, Response,
     RichText, Sense, Stroke, StrokeKind, TextStyle, Theme, Ui, UiBuilder, Vec2, pos2, text::LayoutJob, vec2,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -29,6 +30,8 @@ pub fn run() -> Result<(), String> {
         options,
         Box::new(|cc| {
             setup_style(&cc.egui_ctx);
+            // PNG and SVG app icons, read from disk.
+            egui_extras::install_image_loaders(&cc.egui_ctx);
             // Debug/screenshot override; normally the window follows the system theme.
             match std::env::var("UPCHECK_THEME").as_deref() {
                 Ok("light") => cc.egui_ctx.set_theme(Theme::Light),
@@ -239,8 +242,130 @@ struct Task {
     admin: bool,
 }
 
+/// What a check found, plus what sources.toml says, for the "Manage apps" page.
+struct Checked {
+    rows: Vec<Row>,
+    ignore: Vec<String>,
+    tracked: Vec<Tracked>,
+    /// Icons for names in the ignore list that have no row (lowercase name, icon).
+    ignored_icons: Vec<(String, PathBuf)>,
+}
+
+/// One `[[app]]` entry in sources.toml.
+#[derive(Clone)]
+struct Tracked {
+    name: String,
+    kind: String,
+    /// Its Flatpak ID, which the ignore list may name instead.
+    flatpak: Option<String>,
+    /// Only looked up when the app is ignored (otherwise its row has it).
+    icon: Option<PathBuf>,
+}
+
+/// One line of the "Manage apps" list.
+struct Entry {
+    name: String,
+    kind: String,
+    icon: Option<PathBuf>,
+    checked: bool,
+    tracked: bool,
+    /// Another name the ignore list may use for it (a Flatpak ID).
+    alt: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    Updates,
+    Manage,
+}
+
+#[derive(Clone, Copy, PartialEq, Default)]
+enum Place {
+    #[default]
+    AppImage,
+    Flatpak,
+    Rpm,
+}
+
+#[derive(Clone, Copy, PartialEq, Default)]
+enum Source {
+    #[default]
+    Github,
+    Json,
+}
+
+/// The "Add app" form.
+#[derive(Default)]
+struct AppForm {
+    name: String,
+    place: Place,
+    path: String,
+    flatpak: String,
+    rpm: String,
+    source: Source,
+    repo: String,
+    asset: String,
+    url: String,
+    pointer: String,
+    error: Option<String>,
+}
+
+impl AppForm {
+    /// The `[[app]]` entry this form describes, or what is still missing.
+    fn app(&self) -> Result<App, String> {
+        let field = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+        let name = field(&self.name).ok_or("Give the app a name.")?;
+        let mut app = App { name, ..Default::default() };
+        match self.place {
+            Place::AppImage => app.installed_appimage = Some(field(&self.path).ok_or("Choose the AppImage file.")?),
+            Place::Flatpak => app.installed_flatpak = Some(field(&self.flatpak).ok_or("Enter the Flatpak ID, such as com.example.App.")?),
+            Place::Rpm => app.installed_rpm = Some(field(&self.rpm).ok_or("Enter the RPM package name.")?),
+        }
+        match self.source {
+            Source::Github => {
+                let repo = field(&self.repo).ok_or("Enter the GitHub repository as owner/repo.")?;
+                // A pasted repository address works too.
+                let short = repo
+                    .strip_prefix("https://github.com/")
+                    .or_else(|| repo.strip_prefix("github.com/"))
+                    .map(|r| r.trim_end_matches('/').trim_end_matches(".git").to_string())
+                    .unwrap_or(repo);
+                app.github = Some(short);
+                app.asset = field(&self.asset);
+            }
+            Source::Json => {
+                app.json_url = Some(field(&self.url).ok_or("Enter the address of the JSON file.")?);
+                app.json_pointer = Some(field(&self.pointer).ok_or("Enter where the version is in the JSON, such as /version.")?);
+            }
+        }
+        Ok(app)
+    }
+}
+
+/// A config error about one app, said without the app's name in front.
+fn form_error(e: &str, name: &str) -> String {
+    let e = e.strip_prefix(&format!("{name}: ")).unwrap_or(e);
+    // The form's words for sources.toml's keys.
+    let mut e = e.to_string();
+    for (key, words) in [
+        ("installed_appimage and installed_file need", "the AppImage file needs"),
+        ("installed_appimage", "the AppImage file"),
+        ("json_pointer", "the version location"),
+        ("json_url", "the JSON address"),
+        ("github", "the repository"),
+        ("asset", "the file ending"),
+    ] {
+        e = e.replace(key, words);
+    }
+    let mut c = e.chars();
+    let e = c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or_default();
+    if e.ends_with('.') { e } else { format!("{e}.") }
+}
+
 enum Msg {
-    Checked(Result<Vec<Row>, String>),
+    Checked(Result<Checked, String>),
+    /// A file chosen in the AppImage picker.
+    Picked(String),
     JobStarted { name: String },
     JobDone { name: String, ok: bool, output: String },
 }
@@ -305,12 +430,30 @@ struct Gui {
     shot: Option<String>,
     /// When the window first had something to show, so the screenshot waits for it to settle.
     shot_ready_at: Option<f64>,
+    view: View,
+    /// From sources.toml at the last check.
+    ignore: Vec<String>,
+    tracked: Vec<Tracked>,
+    /// Kind and icon of every app seen this session (by lowercase name), so an app keeps
+    /// its icon in "Manage apps" after unticking it removes its row.
+    seen: HashMap<String, (String, Option<PathBuf>)>,
+    /// The last change made on "Manage apps": (failed, message).
+    manage_note: Option<(bool, String)>,
+    filter: String,
+    form: Option<AppForm>,
+    /// kdialog or zenity is there to pick an AppImage file.
+    picker: bool,
+    /// sources.toml's modified time when last read or written, to notice edits made in an editor.
+    config_mtime: Option<std::time::SystemTime>,
+    /// An editor was opened on sources.toml: watch the file and check again when it's saved.
+    watch_config: bool,
+    last_poll: f64,
 }
 
 impl Gui {
     fn new() -> Gui {
         let (tx, rx) = channel();
-        Gui {
+        let mut gui = Gui {
             tx,
             rx,
             rows: vec![],
@@ -334,7 +477,42 @@ impl Gui {
             demo: std::env::var("UPCHECK_GUI_DEMO").ok().filter(|v| !v.is_empty() && v != "0"),
             shot: std::env::var("UPCHECK_GUI_SHOT").ok().filter(|v| !v.is_empty()),
             shot_ready_at: None,
+            view: View::Updates,
+            ignore: vec![],
+            tracked: vec![],
+            seen: HashMap::new(),
+            manage_note: None,
+            filter: String::new(),
+            form: None,
+            picker: crate::util::have("kdialog") || crate::util::have("zenity"),
+            config_mtime: None,
+            watch_config: false,
+            last_poll: 0.0,
+        };
+        // Debug/screenshot: open on "Manage apps" (`manage`), with the form filled in (`add`) or showing an error (`add-error`).
+        match std::env::var("UPCHECK_GUI_VIEW").as_deref() {
+            Ok("manage") => gui.view = View::Manage,
+            Ok(v @ ("add" | "add-error")) => {
+                gui.view = View::Manage;
+                let mut f = AppForm {
+                    name: "Obsidian".into(),
+                    path: "~/Applications/Obsidian.AppImage".into(),
+                    repo: "obsidianmd/obsidian-releases".into(),
+                    asset: "AppImage".into(),
+                    ..Default::default()
+                };
+                if v == "add-error" {
+                    f.repo = "https://gitlab.com/obsidian/releases".into();
+                    f.error = f.app().and_then(|a| config::add_app(config::DEFAULT_CONFIG, &a).map_err(|e| form_error(&e, &a.name))).err();
+                }
+                gui.form = Some(f);
+            }
+            _ => {}
         }
+        if gui.demo.is_some() {
+            gui.ignore = vec!["Bottles".into()];
+        }
+        gui
     }
 
     fn start_check(&mut self, ctx: &egui::Context) {
@@ -343,7 +521,11 @@ impl Gui {
             return;
         }
         self.checking = true;
+        if self.demo.is_none() {
+            self.config_mtime = config_mtime();
+        }
         let (tx, ctx, boxes, demo) = (self.tx.clone(), ctx.clone(), self.containers, self.demo.clone());
+        let demo_ignore = self.ignore.clone();
         std::thread::spawn(move || {
             let result = if let Some(mode) = demo {
                 // `=checking` holds the checking state long enough to look at it.
@@ -351,10 +533,15 @@ impl Gui {
                 if mode == "error" {
                     Err("sources.toml line 12: expected `=` after key `github`".to_string())
                 } else {
-                    Ok(demo::rows())
+                    let mut rows = demo::rows();
+                    rows.retain(|r| !demo_ignore.iter().any(|i| i.eq_ignore_ascii_case(&r.name)));
+                    Ok(Checked { rows, ignored_icons: ignored_icons(&demo_ignore, &[]), ignore: demo_ignore, tracked: demo::tracked() })
                 }
             } else {
-                config::load().map(|cfg| crate::collect(&cfg, boxes))
+                config::load().map(|cfg| {
+                    let rows = crate::collect(&cfg, boxes);
+                    snapshot(&cfg, rows)
+                })
             };
             let _ = tx.send(Msg::Checked(result));
             ctx.request_repaint();
@@ -406,10 +593,30 @@ impl Gui {
         let mut recheck = false;
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                Msg::Picked(path) => {
+                    if let Some(f) = self.form.as_mut() {
+                        f.path = tilde(&path);
+                        f.place = Place::AppImage;
+                    }
+                }
                 Msg::Checked(result) => {
                     self.checking = false;
                     match result {
-                        Ok(rows) => {
+                        Ok(Checked { rows, ignore, tracked, ignored_icons }) => {
+                            for r in rows.iter().filter(|r| r.kind != "upcheck") {
+                                self.seen.insert(r.name.to_lowercase(), (r.kind.clone(), r.icon.clone()));
+                            }
+                            for t in tracked.iter().filter(|t| t.icon.is_some()) {
+                                self.seen.entry(t.name.to_lowercase()).or_insert((t.kind.clone(), None)).1 = t.icon.clone();
+                            }
+                            for (name, icon) in ignored_icons {
+                                self.seen.entry(name).or_insert((String::new(), None)).1.get_or_insert(icon);
+                            }
+                            // A change made during this check is checked again next; keep showing it until then.
+                            if !self.recheck_queued {
+                                self.ignore = ignore;
+                            }
+                            self.tracked = tracked;
                             // Keep running jobs, and failures or terminal hand-offs for apps that still need it.
                             self.jobs.retain(|name, j| match j {
                                 Job::Queued | Job::Running => true,
@@ -697,20 +904,50 @@ impl Gui {
             if r.changed() {
                 self.start_check(&ctx);
             }
-            // While the error banner shows, its own button replaces this link.
-            let show_link = self.error.is_none();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if show_link && link_button(ui, "Edit tracked apps", p.link, true, 13.5).on_hover_text(format!("Opens {}", config::config_path().display())).clicked() {
-                    self.open_config();
+                let r = link_button(ui, "Manage apps", p.link, false, 13.5).on_hover_text("Choose which apps are checked, or add one");
+                if r.clicked() {
+                    self.view = View::Manage;
                 }
             });
         });
     }
 
-    fn open_config(&self) {
-        if self.demo.is_none() {
-            let _ = Command::new("xdg-open").arg(config::config_path()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    /// Open sources.toml in a text editor, and check again whenever it is saved.
+    fn edit_raw(&mut self) {
+        if self.demo.is_some() {
+            self.manage_note = Some((false, "Demo: no editor opened.".into()));
+            return;
         }
+        // Make sure the file is there (it is written on first run).
+        if !config::config_path().exists() {
+            let _ = config::load();
+        }
+        match open_in_editor(&config::config_path()) {
+            Ok(editor) => {
+                self.watch_config = true;
+                self.config_mtime = config_mtime();
+                self.manage_note = Some((false, format!("Opened sources.toml in {editor}. The list updates when you save it.")));
+            }
+            Err(e) => self.manage_note = Some((true, e)),
+        }
+    }
+
+    /// While an editor has sources.toml open, check again each time it is saved.
+    fn poll_config(&mut self, ctx: &egui::Context) {
+        if !self.watch_config {
+            return;
+        }
+        let t = ctx.input(|i| i.time);
+        if t - self.last_poll >= 1.5 {
+            self.last_poll = t;
+            let now = config_mtime();
+            if now != self.config_mtime && !self.busy() {
+                self.config_mtime = now;
+                self.start_check(ctx);
+            }
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(1500));
     }
 
     // ── Body ──────────────────────────────────────────────────────────────────
@@ -720,7 +957,7 @@ impl Gui {
         ui.add_space(14.0);
         if let Some(e) = self.error.clone() {
             if error_banner(ui, &e) {
-                self.open_config();
+                self.edit_raw();
             }
             ui.add_space(12.0);
         }
@@ -745,7 +982,7 @@ impl Gui {
             (Status::Update, "Updates", ""),
             (Status::NotInstalled, "Not installed", ""),
             (Status::Unknown, "Installed version unknown", "upcheck can't read which version is installed."),
-            (Status::NoSource, "No update source", "Add a source under “Edit tracked apps” to check these."),
+            (Status::NoSource, "No update source", "Add a source under “Manage apps” to check these."),
             (Status::Error, "Couldn't check", ""),
         ];
         let mut first = true;
@@ -1139,6 +1376,499 @@ impl Gui {
     }
 }
 
+// ── Manage apps ───────────────────────────────────────────────────────────────
+
+impl Gui {
+    /// Every app upcheck knows about: rows from the last check, `[[app]]` entries and the ignore list.
+    fn entries(&self) -> Vec<Entry> {
+        let off = |n: &str| self.ignore.iter().any(|i| i.trim().eq_ignore_ascii_case(n.trim()));
+        let seen = |n: &str| self.seen.get(&n.to_lowercase()).cloned().unwrap_or_default();
+        let mut out: Vec<Entry> = vec![];
+        let mut have: HashSet<String> = HashSet::new();
+        for t in &self.tracked {
+            let row = self.rows.iter().find(|r| r.name.eq_ignore_ascii_case(&t.name));
+            let (kind, icon) = match row {
+                Some(r) => (r.kind.clone(), r.icon.clone()),
+                None => {
+                    let (k, i) = seen(&t.name);
+                    (if k.is_empty() { t.kind.clone() } else { k }, t.icon.clone().or(i))
+                }
+            };
+            have.insert(t.name.to_lowercase());
+            have.extend(t.flatpak.iter().map(|f| f.to_lowercase()));
+            let checked = !off(&t.name) && !t.flatpak.as_deref().is_some_and(off);
+            out.push(Entry { name: t.name.clone(), kind, icon, checked, tracked: true, alt: t.flatpak.clone() });
+        }
+        for r in self.rows.iter().filter(|r| r.kind != "upcheck") {
+            if have.insert(r.name.to_lowercase()) {
+                out.push(Entry { name: r.name.clone(), kind: r.kind.clone(), icon: r.icon.clone(), checked: !off(&r.name), tracked: false, alt: None });
+            }
+        }
+        for name in self.ignore.iter().map(|i| i.trim()).filter(|i| !i.is_empty()) {
+            if have.insert(name.to_lowercase()) {
+                let (kind, icon) = seen(name);
+                out.push(Entry { name: name.to_string(), kind, icon, checked: false, tracked: false, alt: None });
+            }
+        }
+        out.sort_by_key(|e| e.name.to_lowercase());
+        out
+    }
+
+    /// Tick (check again) or untick (add to `ignore`) an app, save sources.toml, then check again.
+    fn set_checked(&mut self, ctx: &egui::Context, e: &Entry, on: bool) {
+        let names: Vec<String> = if on { std::iter::once(e.name.clone()).chain(e.alt.clone()).collect() } else { vec![e.name.clone()] };
+        let before = self.ignore.clone();
+        if on {
+            self.ignore.retain(|i| !names.iter().any(|n| i.trim().eq_ignore_ascii_case(n)));
+        } else {
+            self.ignore.push(e.name.clone());
+        }
+        let saved = if self.demo.is_some() {
+            Ok(())
+        } else {
+            config::read_text()
+                .and_then(|mut text| {
+                    for n in &names {
+                        text = config::set_ignored(&text, n, !on)?;
+                    }
+                    Ok(text)
+                })
+                .and_then(|text| config::save_text(&text))
+        };
+        match saved {
+            Ok(()) => {
+                let what = if on { "is checked again" } else { "won't be checked. It's on the ignore list in sources.toml" };
+                self.manage_note = Some((false, format!("{} {what}.", e.name)));
+                if self.demo.is_none() {
+                    self.config_mtime = config_mtime();
+                }
+                self.start_check(ctx);
+            }
+            Err(err) => {
+                self.ignore = before;
+                self.manage_note = Some((true, format!("Couldn't save the change: {err}")));
+            }
+        }
+    }
+
+    fn submit_form(&mut self, ctx: &egui::Context) {
+        let demo = self.demo.is_some();
+        let Some(form) = self.form.as_mut() else { return };
+        let app = match form.app() {
+            Ok(a) => a,
+            Err(e) => {
+                form.error = Some(e);
+                return;
+            }
+        };
+        // The demo checks the entry against the default file and saves nothing.
+        let text = if demo { Ok(config::DEFAULT_CONFIG.to_string()) } else { config::read_text() };
+        let result = text.and_then(|t| config::add_app(&t, &app)).and_then(|t| if demo { Ok(()) } else { config::save_text(&t) });
+        match result {
+            Ok(()) => {
+                self.form = None;
+                self.manage_note = Some((false, format!("Added {}. Checking it now.", app.name)));
+                if !demo {
+                    self.config_mtime = config_mtime();
+                }
+                self.start_check(ctx);
+            }
+            Err(e) => form.error = Some(form_error(&e, &app.name)),
+        }
+    }
+
+    /// Ask for an AppImage file in the desktop's own file dialog, without blocking the window.
+    fn pick_appimage(&self) {
+        let (tx, start) = (self.tx.clone(), crate::util::home().join("Applications"));
+        let start = if start.is_dir() { start } else { crate::util::home() };
+        std::thread::spawn(move || {
+            let dir = format!("{}/", start.display());
+            let kde = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_uppercase().contains("KDE");
+            let kdialog = ["kdialog", "--title", "Choose the AppImage", "--getopenfilename", &dir, "*.AppImage *.appimage|AppImages"];
+            let zenity = ["zenity", "--file-selection", "--title=Choose the AppImage", &format!("--filename={dir}"), "--file-filter=AppImages | *.AppImage *.appimage"];
+            let order: [&[&str]; 2] = if kde { [&kdialog, &zenity] } else { [&zenity, &kdialog] };
+            for cmd in order {
+                if !crate::util::have(cmd[0]) {
+                    continue;
+                }
+                if let Ok(out) = Command::new(cmd[0]).args(&cmd[1..]).stdin(Stdio::null()).stderr(Stdio::null()).output() {
+                    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if out.status.success() && !path.is_empty() {
+                        let _ = tx.send(Msg::Picked(path));
+                    }
+                }
+                return;
+            }
+        });
+    }
+
+    fn manage_header(&mut self, ui: &mut Ui) {
+        let p = pal(ui);
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(46.0, 46.0), Sense::hover());
+            let back = ui.put(Rect::from_center_size(rect.center(), Vec2::splat(34.0)), |ui: &mut Ui| {
+                button_for(ui, "", "Back to updates", Some(Icon::ChevronLeft), Kind::Secondary, true)
+            });
+            if back.on_hover_text("Back to updates (Esc)").clicked() {
+                self.view = View::Updates;
+                self.form = None;
+            }
+            ui.add_space(6.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let path = config::config_path();
+                let r = button_for(ui, "Edit raw…", "Edit sources.toml in a text editor", Some(Icon::External), Kind::Secondary, true)
+                    .on_hover_text(format!("Opens {} in your text editor", path.display()));
+                if r.clicked() {
+                    self.edit_raw();
+                }
+                ui.add_space(8.0);
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add(egui::Label::new(RichText::new("Manage apps").font(font(21.0, SEMIBOLD)).color(p.text)).truncate());
+                    let sub = if self.checking { "Checking again…" } else { "Untick an app to stop checking it. Changes are saved to sources.toml." };
+                    let r = ui.add(egui::Label::new(RichText::new(sub).font(font(13.0, "")).color(p.dim)).truncate());
+                    live(ui, &r);
+                });
+            });
+        });
+    }
+
+    fn manage_body(&mut self, ui: &mut Ui) {
+        let p = pal(ui);
+        let ctx = ui.ctx().clone();
+        ui.add_space(14.0);
+        if let Some((failed, note)) = self.manage_note.clone() {
+            ui.horizontal(|ui| {
+                let (icon, color) = if failed { (Icon::Alert, p.err) } else { (Icon::Check, p.ok) };
+                let (rect, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
+                paint_icon(ui, Rect::from_center_size(rect.center(), Vec2::splat(14.0)), icon, color, 1.9);
+                let r = ui.add(egui::Label::new(RichText::new(note).size(13.0).color(if failed { p.err } else { p.dim })).wrap());
+                live(ui, &r);
+            });
+            ui.add_space(10.0);
+        }
+
+        if self.form.is_some() {
+            self.form_ui(ui, &ctx);
+        } else if button(ui, "Add app", Some(Icon::Plus), Kind::Secondary, true)
+            .on_hover_text("Track an app upcheck can't find by itself: an AppImage, Flatpak or RPM with a GitHub or JSON update source")
+            .clicked()
+        {
+            self.form = Some(AppForm::default());
+        }
+        ui.add_space(18.0);
+
+        let entries = self.entries();
+        let on = entries.iter().filter(|e| e.checked).count();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Apps").font(font(13.5, SEMIBOLD)).color(p.dim));
+            if !entries.is_empty() {
+                count_badge(ui, entries.len(), p.border, p.dim, &plural(entries.len(), "app"));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let hint = RichText::new("Filter").color(p.faint);
+                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(hint).desired_width(200.0))
+                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::SearchInput, true, "Filter apps"));
+            });
+        });
+        let hint = if entries.is_empty() {
+            String::new()
+        } else {
+            format!("{on} of {} checked. Ticked apps are checked; unticking one adds it to the ignore list.", entries.len())
+        };
+        if !hint.is_empty() {
+            ui.add(egui::Label::new(RichText::new(hint).size(12.5).color(p.dim)).wrap());
+        }
+        ui.add_space(6.0);
+        if entries.is_empty() {
+            if self.checking {
+                skeleton(ui);
+            }
+            return;
+        }
+        let want = self.filter.trim().to_lowercase();
+        let shown: Vec<&Entry> = entries.iter().filter(|e| want.is_empty() || e.name.to_lowercase().contains(&want) || e.kind.to_lowercase().contains(&want)).collect();
+        if shown.is_empty() {
+            ui.label(RichText::new(format!("No apps match “{}”.", self.filter.trim())).color(p.dim));
+        }
+        for e in shown {
+            if let Some(on) = entry_ui(ui, e) {
+                self.set_checked(&ctx, e, on);
+            }
+            ui.add_space(4.0);
+        }
+        ui.add_space(16.0);
+    }
+
+    fn form_ui(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let p = pal(ui);
+        let picker = self.picker;
+        let (mut submit, mut cancel, mut browse) = (false, false, false);
+        let Some(f) = self.form.as_mut() else { return };
+        egui::Frame::new()
+            .fill(p.card)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(10.0)
+            .inner_margin(Margin::symmetric(18, 16))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Add an app").font(font(16.0, SEMIBOLD)).color(p.text));
+                ui.label(RichText::new("Saved as a new [[app]] entry at the end of sources.toml.").size(12.5).color(p.dim));
+                ui.add_space(10.0);
+                let wide = (ui.available_width() - 150.0).clamp(200.0, 420.0);
+                let mut enter = false;
+                let mut text = |ui: &mut Ui, value: &mut String, hint: &str, label: &Response, width: f32| {
+                    let r = ui.add(egui::TextEdit::singleline(value).hint_text(RichText::new(hint).color(p.faint)).desired_width(width)).labelled_by(label.id);
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        enter = true;
+                    }
+                    r
+                };
+                let key = |ui: &mut Ui, t: &str| ui.label(RichText::new(t).font(font(13.5, MEDIUM)).color(p.dim));
+                egui::Grid::new("add-app").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+                    let l = key(ui, "Name");
+                    text(ui, &mut f.name, "As it should appear in the list", &l, wide);
+                    ui.end_row();
+
+                    key(ui, "Installed as");
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut f.place, Place::AppImage, "AppImage file");
+                        ui.radio_value(&mut f.place, Place::Flatpak, "Flatpak");
+                        ui.radio_value(&mut f.place, Place::Rpm, "RPM package");
+                    });
+                    ui.end_row();
+
+                    match f.place {
+                        Place::AppImage => {
+                            let l = key(ui, "File");
+                            ui.horizontal(|ui| {
+                                let w = if picker { wide - 96.0 } else { wide };
+                                text(ui, &mut f.path, "~/Applications/App.AppImage", &l, w);
+                                if picker && button_for(ui, "Browse…", "Choose the AppImage file", None, Kind::Secondary, true).clicked() {
+                                    browse = true;
+                                }
+                            });
+                        }
+                        Place::Flatpak => {
+                            let l = key(ui, "Flatpak ID");
+                            text(ui, &mut f.flatpak, "com.example.App", &l, wide);
+                        }
+                        Place::Rpm => {
+                            let l = key(ui, "Package");
+                            text(ui, &mut f.rpm, "package-name (as `rpm -q` knows it)", &l, wide);
+                        }
+                    }
+                    ui.end_row();
+
+                    key(ui, "Updates from");
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut f.source, Source::Github, "GitHub releases");
+                        ui.radio_value(&mut f.source, Source::Json, "A JSON file");
+                    });
+                    ui.end_row();
+
+                    match f.source {
+                        Source::Github => {
+                            let l = key(ui, "Repository");
+                            text(ui, &mut f.repo, "owner/repo", &l, wide);
+                            ui.end_row();
+                            let l = key(ui, "File ending");
+                            text(ui, &mut f.asset, "Optional, e.g. x86_64.AppImage, so Update can install it", &l, wide);
+                            ui.end_row();
+                        }
+                        Source::Json => {
+                            let l = key(ui, "Address");
+                            text(ui, &mut f.url, "https://example.com/latest.json", &l, wide);
+                            ui.end_row();
+                            let l = key(ui, "Version at");
+                            text(ui, &mut f.pointer, "/version", &l, wide);
+                            ui.end_row();
+                        }
+                    }
+                });
+                if enter {
+                    submit = true;
+                }
+                if let Some(e) = &f.error {
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
+                        paint_icon(ui, Rect::from_center_size(rect.center(), Vec2::splat(14.0)), Icon::Alert, p.err, 1.9);
+                        let r = ui.add(egui::Label::new(RichText::new(e).size(13.0).color(p.err)).wrap());
+                        live(ui, &r);
+                    });
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if button(ui, "Add app", Some(Icon::Plus), Kind::Primary, true).clicked() {
+                        submit = true;
+                    }
+                    if button(ui, "Cancel", None, Kind::Secondary, true).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if browse {
+            self.pick_appimage();
+        }
+        if cancel {
+            self.form = None;
+        } else if submit {
+            self.submit_form(ctx);
+        }
+    }
+}
+
+/// One app in "Manage apps": checkbox, icon, name and where it comes from.
+/// Returns the new ticked state when it was changed.
+fn entry_ui(ui: &mut Ui, e: &Entry) -> Option<bool> {
+    let p = pal(ui);
+    let mut changed = None;
+    let mut card = egui::Frame::new()
+        .fill(p.card)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(10.0)
+        .inner_margin(Margin::symmetric(12, 7))
+        .begin(ui);
+    {
+        let ui = &mut card.content_ui;
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let mut on = e.checked;
+            let r = ui.add(egui::Checkbox::without_text(&mut on));
+            let state = if e.checked { "checked for updates" } else { "not checked" };
+            r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, format!("{}, {state}", e.name)));
+            if r.changed() {
+                changed = Some(on);
+            }
+            app_icon(ui, &e.name, &e.kind, e.icon.as_deref(), 26.0, !e.checked);
+            ui.add_space(4.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let tag = match (e.tracked, e.checked) {
+                    (_, false) => Some("Ignored"),
+                    (true, true) => Some("In sources.toml"),
+                    _ => None,
+                };
+                if let Some(t) = tag {
+                    egui::Frame::new().fill(p.chip).corner_radius(11.0).inner_margin(Margin::symmetric(9, 3)).show(ui, |ui| {
+                        ui.label(RichText::new(t).size(12.0).color(p.dim));
+                    });
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let color = if e.checked { p.text } else { p.dim };
+                    let cap = ui.available_width() * 0.65;
+                    let name = ui.scope(|ui| {
+                        ui.set_max_width(cap);
+                        ui.add(egui::Label::new(RichText::new(&e.name).font(font(14.0, MEDIUM)).color(color)).truncate().sense(Sense::click()))
+                    });
+                    // The name toggles too: a bigger target than the box.
+                    if name.inner.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        changed = Some(!e.checked);
+                    }
+                    // An ignored name upcheck hasn't seen this session has no kind to show.
+                    let kind = if e.kind.is_empty() { String::new() } else { kind_label(&e.kind) };
+                    ui.add(egui::Label::new(RichText::new(kind).size(12.0).color(p.dim)).truncate());
+                });
+            });
+        });
+    }
+    let rect = card.content_ui.min_rect() + card.frame.inner_margin;
+    if ui.rect_contains_pointer(rect) {
+        card.frame.fill = p.card_hover;
+        card.frame.stroke = Stroke::new(1.0, p.faint.gamma_multiply(0.5));
+    }
+    card.end(ui);
+    changed
+}
+
+/// What the window keeps from a check, with sources.toml's ignore list and `[[app]]` entries.
+fn snapshot(cfg: &config::Config, rows: Vec<Row>) -> Checked {
+    let off = |n: &str| cfg.ignore.iter().any(|i| i.trim().eq_ignore_ascii_case(n.trim()));
+    let tracked = cfg
+        .app
+        .iter()
+        .map(|a| {
+            let ignored = off(&a.name) || a.installed_flatpak.as_deref().is_some_and(off);
+            Tracked {
+                name: a.name.clone(),
+                kind: a.configured_kind().to_string(),
+                flatpak: a.installed_flatpak.clone(),
+                // Ignored apps have no row to carry an icon.
+                icon: if ignored { crate::icons::for_app(a) } else { None },
+            }
+        })
+        .collect();
+    let names: Vec<&str> = cfg.app.iter().map(|a| a.name.as_str()).collect();
+    Checked { rows, ignored_icons: ignored_icons(&cfg.ignore, &names), ignore: cfg.ignore.clone(), tracked }
+}
+
+/// Icons for ignored names that aren't `[[app]]` entries: a Flatpak ID, or an installed app's name.
+fn ignored_icons(ignore: &[String], apps: &[&str]) -> Vec<(String, PathBuf)> {
+    ignore
+        .iter()
+        .map(|i| i.trim())
+        .filter(|i| !i.is_empty() && !apps.iter().any(|a| a.eq_ignore_ascii_case(i)))
+        .filter_map(|i| crate::icons::flatpak(i, true).or_else(|| crate::icons::by_name(i)).map(|p| (i.to_lowercase(), p)))
+        .collect()
+}
+
+/// sources.toml's modified time.
+fn config_mtime() -> Option<std::time::SystemTime> {
+    std::fs::metadata(config::config_path()).and_then(|m| m.modified()).ok()
+}
+
+/// A path under the home folder written with `~/`, as sources.toml's examples are.
+fn tilde(path: &str) -> String {
+    let home = crate::util::home();
+    match Path::new(path).strip_prefix(&home) {
+        Ok(rest) if home != Path::new("/") => format!("~/{}", rest.display()),
+        _ => path.to_string(),
+    }
+}
+
+/// Editors for sources.toml, in order of preference, with a known install path for those
+/// that may not be on PATH when the window starts from the menu. `xdg-open` is the last resort.
+const EDITORS: [(&str, Option<&str>); 8] = [
+    ("cursor", None),
+    ("antigravity", Some("/home/linuxbrew/.linuxbrew/bin/antigravity")),
+    ("zed", None),
+    ("code", None),
+    ("kate", None),
+    ("kwrite", None),
+    ("gnome-text-editor", None),
+    ("xdg-open", None),
+];
+
+/// The first editor found: (program to run, name to show).
+fn pick_editor(on_path: impl Fn(&str) -> bool, exists: impl Fn(&str) -> bool) -> Option<(String, &'static str)> {
+    EDITORS.iter().find_map(|(name, known)| {
+        if on_path(name) {
+            Some((name.to_string(), *name))
+        } else {
+            known.filter(|k| exists(k)).map(|k| (k.to_string(), *name))
+        }
+    })
+}
+
+/// Open a file in the first editor found, detached so it outlives the window.
+fn open_in_editor(path: &Path) -> Result<&'static str, String> {
+    use std::os::unix::process::CommandExt;
+    let (prog, name) = pick_editor(crate::util::have, |p| Path::new(p).is_file()).ok_or("No text editor found. Open sources.toml yourself.")?;
+    let mut child = Command::new(&prog)
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("Couldn't start {name}: {e}"))?;
+    // Reap it when it exits, so it never lingers as a zombie.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(if name == "xdg-open" { "your default editor" } else { name })
+}
+
 impl eframe::App for Gui {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -1169,6 +1899,13 @@ impl eframe::App for Gui {
         if refresh && !self.checking && !self.busy() {
             self.check_again(&ctx);
         }
+        // Escape closes the form, then leaves "Manage apps".
+        if self.view == View::Manage && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.form.take().is_none() {
+                self.view = View::Updates;
+            }
+        }
+        self.poll_config(&ctx);
 
         let background: Vec<Task> = self
             .rows
@@ -1199,7 +1936,12 @@ impl eframe::App for Gui {
 
         egui::Panel::top("header")
             .frame(egui::Frame::new().fill(p.header).inner_margin(Margin { left: 22, right: 22, top: 18, bottom: 12 }))
-            .show(ui, |ui| centered(ui, |ui| self.header(ui, &background)));
+            .show(ui, |ui| {
+                centered(ui, |ui| match self.view {
+                    View::Updates => self.header(ui, &background),
+                    View::Manage => self.manage_header(ui),
+                })
+            });
 
         if !self.log.is_empty() {
             egui::Panel::bottom("log")
@@ -1222,7 +1964,10 @@ impl eframe::App for Gui {
                 }
                 let area = ui.available_rect_before_wrap();
                 let column = Rect::from_x_y_ranges(left..=(left + width).min(area.right()), area.y_range());
-                ui.scope_builder(UiBuilder::new().max_rect(column), |ui| self.body(ui));
+                ui.scope_builder(UiBuilder::new().max_rect(column), |ui| match self.view {
+                    View::Updates => self.body(ui),
+                    View::Manage => self.manage_body(ui),
+                });
             });
         });
     }
@@ -1423,14 +2168,39 @@ fn collapsible_header(ui: &mut Ui, title: &str, n: usize, open: bool) -> Respons
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// Coloured square with the app's first letter. The colour says where it came from.
 fn kind_badge(ui: &mut Ui, row: &Row, size: f32) {
+    app_icon(ui, &row.name, &row.kind, row.icon.as_deref(), size, false);
+}
+
+/// The app's own icon when it has one that loads; otherwise a coloured square with its first
+/// letter, the colour saying where it came from. `faded` for apps that aren't checked.
+fn app_icon(ui: &mut Ui, name: &str, kind: &str, icon: Option<&Path>, size: f32, faded: bool) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let fill = kind_color(&row.kind);
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let alpha = if faded { 0.45 } else { 1.0 };
+    if let Some(path) = icon {
+        let img = egui::Image::new(format!("file://{}", path.display())).fit_to_exact_size(rect.size()).tint(Color32::WHITE.gamma_multiply(alpha));
+        match img.load_for_size(ui.ctx(), rect.size()) {
+            Ok(egui::load::TexturePoll::Ready { .. }) => {
+                img.paint_at(ui, rect);
+                return;
+            }
+            // Still loading: a quiet placeholder rather than a letter that flips to an icon.
+            Ok(egui::load::TexturePoll::Pending { .. }) => {
+                ui.painter().rect_filled(rect, size * 0.28, pal(ui).chip);
+                return;
+            }
+            Err(_) => {}
+        }
+    }
+    let fill = kind_color(kind).gamma_multiply(alpha);
     ui.painter().rect_filled(rect, size * 0.28, fill);
-    let letter: String = row.name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into());
-    let g = ui.painter().layout_no_wrap(letter, font(size * 0.46, SEMIBOLD), Color32::WHITE);
-    ui.painter().galley(rect.center() - g.size() / 2.0, g, Color32::WHITE);
+    let letter: String = name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into());
+    let fg = Color32::WHITE.gamma_multiply(alpha);
+    let g = ui.painter().layout_no_wrap(letter, font(size * 0.46, SEMIBOLD), fg);
+    ui.painter().galley(rect.center() - g.size() / 2.0, g, fg);
 }
 
 fn kind_color(kind: &str) -> Color32 {
@@ -1760,6 +2530,7 @@ enum Icon {
     Clock,
     ChevronRight,
     ChevronDown,
+    ChevronLeft,
     Spinner,
 }
 
@@ -1819,6 +2590,7 @@ fn paint_icon(ui: &Ui, rect: Rect, icon: Icon, color: Color32, width: f32) {
             line(vec![pt(0.0, -0.5), pt(0.0, 0.0), pt(0.4, 0.25)]);
         }
         Icon::ChevronRight => line(vec![pt(-0.25, -0.6), pt(0.35, 0.0), pt(-0.25, 0.6)]),
+        Icon::ChevronLeft => line(vec![pt(0.25, -0.6), pt(-0.35, 0.0), pt(0.25, 0.6)]),
         Icon::ChevronDown => line(vec![pt(-0.6, -0.25), pt(0.0, 0.35), pt(0.6, -0.25)]),
         Icon::Spinner => {
             let t = ui.input(|i| i.time) as f32;
@@ -1971,7 +2743,17 @@ mod demo {
         if std::env::var("UPCHECK_GUI_DEMO").as_deref() == Ok("clean") {
             rows.retain(|r| r.status == Status::UpToDate);
         }
+        // Real icons where this computer has an app by that name; letters for the made-up ones.
+        for r in &mut rows {
+            r.icon = crate::icons::by_name(&r.name).or_else(|| crate::icons::generic(&r.kind));
+        }
         rows
+    }
+
+    /// `[[app]]` entries to go with the fake rows.
+    pub fn tracked() -> Vec<super::Tracked> {
+        let t = |name: &str, kind: &str| super::Tracked { name: name.into(), kind: kind.into(), flatpak: None, icon: None };
+        vec![t("DemoMusic", "flatpak file"), t("DemoChat", "flatpak file"), t("Broken Example", "appimage"), t("Hand-installed CLI", "app")]
     }
 
     /// A fake background job: sleeps, then succeeds unless the name says "Broken".
@@ -2013,6 +2795,41 @@ mod tests {
         assert_eq!(r("curl: (28) Operation too slow"), "couldn't reach the server");
         assert_eq!(r("Error: the download is empty"), "the download was empty");
         assert_eq!(r(super::CANCELLED), "the password prompt was cancelled");
+    }
+
+    #[test]
+    fn add_app_form_builds_entries() {
+        use super::{AppForm, Place, Source};
+        let mut f = AppForm { name: " Foo ".into(), path: "~/Applications/Foo.AppImage".into(), repo: "https://github.com/foo/bar.git".into(), ..Default::default() };
+        let app = f.app().unwrap();
+        assert_eq!((app.name.as_str(), app.github.as_deref(), app.asset.as_deref()), ("Foo", Some("foo/bar"), None));
+        assert_eq!(app.installed_appimage.as_deref(), Some("~/Applications/Foo.AppImage"));
+        f.place = Place::Flatpak;
+        assert_eq!(f.app().unwrap_err(), "Enter the Flatpak ID, such as com.example.App.");
+        f.flatpak = "com.foo.Bar".into();
+        f.source = Source::Json;
+        f.url = "https://foo/v.json".into();
+        assert!(f.app().unwrap_err().contains("/version"));
+        f.pointer = "/v".into();
+        let app = f.app().unwrap();
+        assert_eq!((app.installed_flatpak.as_deref(), app.installed_appimage.as_deref(), app.github.as_deref()), (Some("com.foo.Bar"), None, None));
+        assert!(crate::config::add_app(crate::config::DEFAULT_CONFIG, &app).is_ok());
+        assert_eq!(AppForm::default().app().unwrap_err(), "Give the app a name.");
+        assert_eq!(super::form_error("Foo: github should be \"owner/repo\", not a URL", "Foo"), "The repository should be \"owner/repo\", not a URL.");
+    }
+
+    #[test]
+    fn picks_editors_in_order() {
+        let none = |_: &str| false;
+        assert_eq!(super::pick_editor(|p| p == "kate" || p == "zed", none).map(|e| e.1), Some("zed"));
+        // Not on PATH, but at its known place.
+        let at = super::pick_editor(|p| p == "kate", |p| p.ends_with("/antigravity")).unwrap();
+        assert_eq!(at, ("/home/linuxbrew/.linuxbrew/bin/antigravity".to_string(), "antigravity"));
+        assert_eq!(super::pick_editor(|p| p == "xdg-open", none).map(|e| e.1), Some("xdg-open"));
+        assert_eq!(super::pick_editor(none, none), None);
+        let home = crate::util::home();
+        assert_eq!(super::tilde(&home.join("Applications/A.AppImage").display().to_string()), "~/Applications/A.AppImage");
+        assert_eq!(super::tilde("/opt/A.AppImage"), "/opt/A.AppImage");
     }
 
     #[test]

@@ -27,7 +27,7 @@ fn default_dirs() -> Vec<String> {
     vec!["~/Applications".into()]
 }
 
-#[derive(Deserialize, Clone, Default)]
+#[derive(Deserialize, Clone, Default, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct App {
     pub name: String,
@@ -83,7 +83,124 @@ pub fn load() -> Result<Config, String> {
     parse(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn parse(text: &str) -> Result<Config, String> {
+/// sources.toml as it is on disk, or the default one if there is none yet.
+pub fn read_text() -> Result<String, String> {
+    let path = config_path();
+    match std::fs::read_to_string(&path) {
+        Ok(t) => Ok(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DEFAULT_CONFIG.to_string()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Save a new sources.toml, only if upcheck can read it back. Written aside and renamed, so a
+/// crash never leaves half a file. A symlinked file (dotfiles) is updated where it really lives.
+pub fn save_text(text: &str) -> Result<(), String> {
+    save_text_to(&config_path(), text)
+}
+
+fn save_text_to(link: &Path, text: &str) -> Result<(), String> {
+    parse(text)?;
+    let link = link.to_path_buf();
+    let path = std::fs::canonicalize(&link).unwrap_or(link);
+    let dir = path.parent().ok_or("bad config path")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let tmp = dir.join(format!(".sources.toml.{}", std::process::id()));
+    let write = || -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        if let Ok(meta) = std::fs::metadata(&path) {
+            std::fs::set_permissions(&tmp, meta.permissions())?;
+        }
+        std::fs::rename(&tmp, &path)
+    };
+    write().map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", path.display())
+    })
+}
+
+fn edit_doc(text: &str) -> Result<toml_edit::DocumentMut, String> {
+    // A file upcheck can't read isn't edited: fix it by hand first.
+    parse(text)?;
+    text.parse::<toml_edit::DocumentMut>().map_err(|e| e.to_string())
+}
+
+/// Leave an app out of the checks (`ignored`), or check it again. Only the `ignore` list
+/// changes; every comment and the rest of the layout stay as they were.
+pub fn set_ignored(text: &str, name: &str, ignored: bool) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("no app name given".into());
+    }
+    let mut doc = edit_doc(text)?;
+    if !doc.contains_key("ignore") {
+        if !ignored {
+            return Ok(text.to_string());
+        }
+        doc.insert("ignore", toml_edit::value(toml_edit::Array::new()));
+    }
+    let list = doc["ignore"].as_array_mut().ok_or("`ignore` in sources.toml isn't a list")?;
+    let same = |v: &toml_edit::Value| v.as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case(name));
+    let had = list.iter().any(same);
+    if ignored && !had {
+        let one_line = !list.to_string().contains('\n');
+        list.push(name);
+        if one_line {
+            list.fmt();
+        }
+    } else if !ignored {
+        list.retain(|v| !same(v));
+    }
+    let out = doc.to_string();
+    parse(&out)?;
+    Ok(out)
+}
+
+/// Add an `[[app]]` entry at the end, checked by the same rules as the rest of the file.
+pub fn add_app(text: &str, app: &App) -> Result<String, String> {
+    let mut doc = edit_doc(text)?;
+    let mut table = toml_edit::Table::new();
+    let fields = [
+        ("name", Some(&app.name)),
+        ("installed_flatpak", app.installed_flatpak.as_ref()),
+        ("installed_appimage", app.installed_appimage.as_ref()),
+        ("installed_rpm", app.installed_rpm.as_ref()),
+        ("installed_file", app.installed_file.as_ref()),
+        ("installed_version", app.installed_version.as_ref()),
+        ("github", app.github.as_ref()),
+        ("asset", app.asset.as_ref()),
+        ("json_url", app.json_url.as_ref()),
+        ("json_pointer", app.json_pointer.as_ref()),
+        ("rpm_repo", app.rpm_repo.as_ref()),
+        ("rpm_name", app.rpm_name.as_ref()),
+        ("fix", app.fix.as_ref()),
+        ("note", app.note.as_ref()),
+    ];
+    for (key, v) in fields {
+        if let Some(v) = v.map(|v| v.trim()).filter(|v| !v.is_empty()) {
+            table.insert(key, toml_edit::value(v));
+        }
+    }
+    if app.exact {
+        table.insert("exact", toml_edit::value(true));
+    }
+    // A blank line before it, like the entries written by hand.
+    table.decor_mut().set_prefix("\n");
+    if !doc.contains_key("app") {
+        doc.insert("app", toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new()));
+    }
+    doc["app"].as_array_of_tables_mut().ok_or("`app` in sources.toml isn't a list of [[app]] entries")?.push(table);
+    let mut out = doc.to_string();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    parse(&out)?;
+    Ok(out)
+}
+
+pub(crate) fn parse(text: &str) -> Result<Config, String> {
     let cfg: Config = toml::from_str(text).map_err(|e| e.to_string())?;
     let mut seen = HashSet::new();
     for app in &cfg.app {
@@ -348,7 +465,7 @@ impl App {
         found(fallback)
     }
 
-    fn configured_kind(&self) -> &'static str {
+    pub(crate) fn configured_kind(&self) -> &'static str {
         if self.installed_flatpak.is_some() {
             "flatpak file"
         } else if self.installed_appimage.is_some() {
@@ -592,6 +709,80 @@ mod tests {
         let latest = |app: App| app.check_with(&state, || Ok(("build-2026.12.09".into(), None))).latest;
         assert_eq!(latest(missing(true)).as_deref(), Some("build-2026.12.09"));
         assert_eq!(latest(missing(false)).as_deref(), Some("2026.12.09"));
+    }
+
+    #[test]
+    fn toggles_ignore_and_keeps_comments() {
+        let off = set_ignored(DEFAULT_CONFIG, "Firefox", true).unwrap();
+        assert!(off.contains("# Names or Flatpak IDs to leave out of the report.\nignore = [\"Firefox\"]\n"), "{off}");
+        // Only that line changed.
+        let changed: Vec<(&str, &str)> = DEFAULT_CONFIG.lines().zip(off.lines()).filter(|(a, b)| a != b).collect();
+        assert_eq!(changed, vec![("ignore = []", "ignore = [\"Firefox\"]")]);
+        assert_eq!(off.lines().count(), DEFAULT_CONFIG.lines().count());
+        let two = set_ignored(&off, "org.gimp.GIMP", true).unwrap();
+        assert!(two.contains("ignore = [\"Firefox\", \"org.gimp.GIMP\"]"), "{two}");
+        assert_eq!(set_ignored(&two, "firefox", true).unwrap(), two, "already ignored, any case");
+        assert_eq!(parse(&two).unwrap().ignore, vec!["Firefox", "org.gimp.GIMP"]);
+        // Ticking both again gives back the file exactly.
+        let back = set_ignored(&set_ignored(&two, "FIREFOX", false).unwrap(), "org.gimp.GIMP", false).unwrap();
+        assert_eq!(back, DEFAULT_CONFIG);
+        // A list written over several lines, with its own comments, keeps them.
+        let multi = "# top\nignore = [\n  \"a\", # why a\n  \"b\",\n]\n";
+        let out = set_ignored(multi, "a", false).unwrap();
+        assert!(out.starts_with("# top\nignore = [") && out.contains("\"b\""), "{out}");
+        assert_eq!(parse(&set_ignored(multi, "c", true).unwrap()).unwrap().ignore, vec!["a", "b", "c"]);
+        // No `ignore` key yet.
+        assert_eq!(parse(&set_ignored("# hi\n", "x", true).unwrap()).unwrap().ignore, vec!["x"]);
+        assert!(set_ignored("ignore = [", "x", true).is_err(), "a broken file isn't touched");
+    }
+
+    #[test]
+    fn saves_through_symlinks_and_refuses_bad_files() {
+        let dir = std::env::temp_dir().join(format!("upcheck-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dotfiles")).unwrap();
+        let real = dir.join("dotfiles/sources.toml");
+        std::fs::write(&real, DEFAULT_CONFIG).unwrap();
+        let link = dir.join("sources.toml");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let text = set_ignored(DEFAULT_CONFIG, "Firefox", true).unwrap();
+        save_text_to(&link, &text).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link stays a link");
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), text);
+        assert!(save_text_to(&link, "ignore = 3\n").is_err());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), text, "a file upcheck can't read is never saved");
+        assert_eq!(std::fs::read_dir(dir.join("dotfiles")).unwrap().count(), 1, "no temp files left");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn appends_apps_by_the_same_rules() {
+        let app = App {
+            name: "Foo".into(),
+            installed_appimage: Some("~/Applications/Foo.AppImage".into()),
+            github: Some("foo/foo".into()),
+            asset: Some("x86_64.AppImage".into()),
+            ..Default::default()
+        };
+        let out = add_app(DEFAULT_CONFIG, &app).unwrap();
+        assert!(out.starts_with(DEFAULT_CONFIG), "everything before is kept as it was");
+        assert_eq!(
+            &out[DEFAULT_CONFIG.len()..],
+            "\n[[app]]\nname = \"Foo\"\ninstalled_appimage = \"~/Applications/Foo.AppImage\"\ngithub = \"foo/foo\"\nasset = \"x86_64.AppImage\"\n"
+        );
+        let cfg = parse(&out).unwrap();
+        assert_eq!(cfg.app.last().unwrap().name, "Foo");
+        // The same checks as a hand-written entry.
+        assert!(add_app(&out, &App { name: "foo".into(), ..app.clone() }).unwrap_err().contains("two apps are called"));
+        let bad = App { github: Some("https://github.com/foo/foo".into()), ..app.clone() };
+        assert!(add_app(DEFAULT_CONFIG, &bad).unwrap_err().contains("owner/repo"));
+        let json = App { github: None, asset: None, json_url: Some("https://x/v.json".into()), json_pointer: Some("version".into()), ..app.clone() };
+        assert!(add_app(DEFAULT_CONFIG, &json).unwrap_err().contains("json_pointer must start with /"));
+        let nowhere = App { name: "Bar".into(), github: Some("a/b".into()), ..Default::default() };
+        assert!(add_app(DEFAULT_CONFIG, &nowhere).unwrap_err().contains("installed_*"));
+        // Into a file with no apps yet.
+        let first = add_app("ignore = []\n", &app).unwrap();
+        assert_eq!(parse(&first).unwrap().app.len(), 1);
     }
 
     #[test]

@@ -71,6 +71,7 @@ pub fn flatpak(claimed: &HashSet<String>, ignore: &HashSet<String>) -> Vec<Row> 
                 continue;
             }
             let mut row = Row::new(name, kind.clone());
+            row.icon = crate::icons::flatpak(id, label == "user");
             row.installed = Some(version.to_string()).filter(|v| !v.is_empty());
             if !live.contains(origin) {
                 row.status = Status::NoSource;
@@ -503,6 +504,12 @@ pub fn appimages(dirs: &[PathBuf], claimed: &HashSet<PathBuf>, ignore: &HashSet<
 }
 
 fn appimage_one(path: &Path) -> Row {
+    let mut row = appimage_row(path);
+    row.icon = crate::icons::appimage(path);
+    row
+}
+
+fn appimage_row(path: &Path) -> Row {
     let info = appimage::inspect(path);
     let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let name = info.name.clone().unwrap_or_else(|| {
