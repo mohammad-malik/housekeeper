@@ -398,12 +398,11 @@ impl Gui {
             // One action column per section, as wide as its widest button, so versions line up.
             // In a narrow window each row fits only what it shows now.
             let slot = list.iter().map(|r| self.slot_width(r, !narrow)).fold(0.0, f32::max);
-            let compact = false;
             let items: Vec<AnyElement> = list
                 .iter()
                 .map(|r| {
                     let slot = if narrow { self.slot_width(r, false) } else { slot };
-                    self.row(r, compact, !shared, slot, narrow, solo.as_deref() == Some(r.name.as_str()), cx).into_any_element()
+                    self.row(r, false, !shared, slot, narrow, solo.as_deref() == Some(r.name.as_str()), cx).into_any_element()
                 })
                 .collect();
             out = out.child(v_flex().gap_2().child(section_header(title, count, &hint, cx)).child(card(items, cx)));

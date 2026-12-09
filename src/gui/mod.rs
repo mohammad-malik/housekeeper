@@ -580,6 +580,8 @@ impl Gui {
 
     /// Run a row's button: update in the background, open a terminal, or open a page.
     fn act(&mut self, row: &Row, window: &mut Window, cx: &mut Context<Self>) {
+        // Most buttons give way to a job state (Waiting, Opened in terminal); keep the keys working.
+        window.focus(&self.focus, cx);
         let name = row.name.clone();
         match row.action() {
             Action::Run(_) | Action::Admin(_) => {

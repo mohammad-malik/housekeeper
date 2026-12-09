@@ -73,6 +73,18 @@ fn state(window: &WindowHandle<Root>, gui: &Entity<Gui>, cx: &mut TestAppContext
     .unwrap()
 }
 
+/// Press Tab until the control with `id` has focus; false if it never does.
+fn tab_to(window: &WindowHandle<Root>, id: &'static str, cx: &mut TestAppContext) -> bool {
+    for _ in 0..30 {
+        press(window, "tab", cx);
+        let focused = cx.update_window((*window).into(), |_, window, _| window.try_find(id).and_then(|e| e.focused())).unwrap();
+        if focused == Some(true) {
+            return true;
+        }
+    }
+    false
+}
+
 fn page(gui: &Entity<Gui>, cx: &mut TestAppContext) -> Page {
     gui.read_with(cx, |g, _| g.view)
 }
@@ -168,16 +180,7 @@ fn back_from_the_filter_keeps_the_keys(cx: &mut TestAppContext) {
 fn update_all_by_keyboard_keeps_the_keys(cx: &mut TestAppContext) {
     let (window, gui) = open(cx);
     // Tab to "Update all", as a keyboard user would, and press it.
-    let mut reached = false;
-    for _ in 0..20 {
-        press(&window, "tab", cx);
-        let focused = cx.update_window(window.into(), |_, window, _| window.find("update-all").focused()).unwrap();
-        if focused == Some(true) {
-            reached = true;
-            break;
-        }
-    }
-    assert!(reached, "Tab reaches Update all");
+    assert!(tab_to(&window, "update-all", cx), "Tab reaches Update all");
     press(&window, "enter", cx);
     assert!(gui.read_with(cx, |g, _| g.busy()), "Enter on Update all starts the updates");
     assert!(cx.update_window(window.into(), |_, window, _| window.try_find("update-all").is_none()).unwrap(), "the button goes away");
@@ -238,4 +241,55 @@ fn finished_jobs_leave_a_closed_log_alone(cx: &mut TestAppContext) {
     let (open, offset) = gui.read_with(cx, |g, _| (g.log_open, g.log_scroll.offset().y));
     assert!(!open);
     assert_eq!(offset, px(0.), "nothing scrolled a log nobody is looking at");
+}
+
+#[gpui_kit::test]
+fn update_in_terminal_keeps_the_keys(cx: &mut TestAppContext) {
+    let (window, gui) = open(cx);
+    // A ujust recipe opens a terminal (the demo opens none) and its button becomes "Opened in terminal".
+    with(&window, &gui, cx, |g, _, cx| {
+        g.rows.push(crate::model::Row::new("Bazzite extras", "system").versions("1", "2", false).fix("ujust update"));
+        cx.notify();
+    });
+    assert!(tab_to(&window, "act-Bazzite extras", cx), "Tab reaches the row's button");
+    press(&window, "enter", cx);
+    assert!(gui.read_with(cx, |g, _| g.jobs.get("Bazzite extras") == Some(&Job::Launched)), "the terminal opened");
+    assert!(cx.update_window(window.into(), |_, window, _| window.try_find("act-Bazzite extras").is_none()).unwrap());
+    assert!(state(&window, &gui, cx).0, "the window has the keys again");
+}
+
+#[gpui_kit::test]
+fn up_and_down_scroll_the_open_log_only(cx: &mut TestAppContext) {
+    // Short enough that the log's output overflows its panel.
+    let (window, gui) = open_demo("states", Some(size(px(880.), px(440.))), cx);
+    let log_y = |cx: &mut TestAppContext| gui.read_with(cx, |g, _| g.log_scroll.offset().y);
+    with(&window, &gui, cx, |g, _, cx| {
+        g.show_log(None);
+        cx.notify();
+    });
+    frames(&window, cx);
+    let end = log_y(cx);
+    assert!(end < px(0.), "an ordinary open shows the end of the log");
+    press(&window, "up", cx);
+    assert!(log_y(cx) > end, "Up scrolls the open log");
+    press(&window, "down", cx);
+    assert_eq!(log_y(cx), end, "Down scrolls it back");
+
+    with(&window, &gui, cx, |g, _, cx| {
+        g.log_open = false;
+        cx.notify();
+    });
+    press(&window, "up", cx);
+    assert_eq!(log_y(cx), end, "a closed log stays put");
+}
+
+#[gpui_kit::test]
+fn edit_under_a_config_error_says_what_happened(cx: &mut TestAppContext) {
+    let (window, gui) = open_demo("error", None, cx);
+    assert!(gui.read_with(cx, |g, _| g.error.is_some()));
+    click(&window, "edit-config", cx);
+    // The note under the banner reads `manage_note` (text nodes aren't queryable here).
+    let note = gui.read_with(cx, |g, _| g.manage_note.clone());
+    assert_eq!(note, Some((false, "Demo: no editor opened.".to_string())));
+    assert_eq!(page(&gui, cx), Page::Updates, "the note shows on the Updates page, under the banner");
 }
