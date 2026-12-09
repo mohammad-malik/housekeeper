@@ -49,13 +49,30 @@ impl Row {
 
     /// Set installed and latest versions and work out the status.
     /// With `exact`, any difference counts as an update (for build IDs with hashes).
-    pub fn versions(mut self, installed: &str, latest: &str, exact: bool) -> Row {
-        self.installed = Some(crate::util::clean(installed));
-        self.latest = Some(crate::util::clean(latest));
+    pub fn versions(self, installed: &str, latest: &str, exact: bool) -> Row {
+        let order = crate::util::compare(installed, latest);
+        self.versions_by(installed, latest, exact, order)
+    }
+
+    /// Like `versions`, with the order worked out by the caller (e.g. RPM's rules).
+    pub fn versions_by(mut self, installed: &str, latest: &str, exact: bool, order: Option<Ordering>) -> Row {
+        use crate::util::{clean, has_number};
+        self.installed = Some(clean(installed));
+        self.latest = Some(clean(latest));
         self.status = if exact {
-            if crate::util::clean(installed) == crate::util::clean(latest) { Status::UpToDate } else { Status::Update }
+            if clean(installed) == clean(latest) { Status::UpToDate } else { Status::Update }
+        } else if clean(installed) == clean(latest) {
+            Status::UpToDate
+        } else if !has_number(latest) {
+            // A tag like "continuous" can't be ordered; calling it an update would never go away.
+            self.status = Status::Error;
+            self.note = Some(format!(
+                "the latest version \"{}\" has no number, so it can't be compared. Set `exact = true` to flag any change.",
+                latest.trim()
+            ));
+            return self;
         } else {
-            match crate::util::compare(installed, latest) {
+            match order {
                 Some(Ordering::Less) => Status::Update,
                 Some(_) => Status::UpToDate,
                 None => Status::Update, // formats differ: flag it rather than hide it
@@ -128,5 +145,7 @@ mod tests {
         assert_eq!(Row::new("x", "y").versions("v1.2", "1.2", true).status, Status::UpToDate);
         assert_eq!(Row::new("x", "y").versions("1.2-abc", "1.2-abd", true).status, Status::Update);
         assert_eq!(Row::new("x", "y").versions("older build", "1.2", false).status, Status::Update);
+        assert_eq!(Row::new("x", "y").versions("1.0", "continuous", false).status, Status::Error);
+        assert_eq!(Row::new("x", "y").versions("continuous", "continuous", true).status, Status::UpToDate);
     }
 }

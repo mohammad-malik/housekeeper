@@ -1,6 +1,6 @@
 //! Where new versions are published: GitHub releases, JSON manifests and RPM repositories.
 
-use crate::util::{clean, compare, fetch, fetch_json, pipe, redirect_target};
+use crate::util::{clean, fetch, fetch_json, final_url, pipe, rpm_compare};
 
 pub struct Asset {
     pub name: String,
@@ -20,31 +20,44 @@ pub struct Release {
 /// (which lists the files but not their checksums).
 pub fn github(repo: &str) -> Result<Release, String> {
     match github_api(repo) {
-        Err(e) if e.starts_with("GitHub's hourly limit") => github_page(repo).map_err(|_| e),
+        Err(e) if e.starts_with("GitHub's hourly limit") => github_page(repo).map_err(|p| format!("{e} ({p})")),
         r => r,
     }
 }
 
 fn github_page(repo: &str) -> Result<Release, String> {
-    let to = redirect_target(&format!("https://github.com/{repo}/releases/latest"))?;
-    let tag = tag_from_redirect(&to).ok_or_else(|| format!("{repo} has no published release on GitHub"))?;
-    let html = fetch(&format!("https://github.com/{repo}/releases/expanded_assets/{tag}"))?;
-    let raw_tag = to.split_once("/releases/tag/").map(|(_, t)| t).unwrap_or(&tag);
-    let assets = page_assets(&String::from_utf8_lossy(&html), repo, raw_tag);
-    Ok(Release { version: clean(&tag), page: to.clone(), assets })
+    let page = final_url(&format!("https://github.com/{repo}/releases/latest"))?;
+    let raw_tag = raw_tag(&page).ok_or_else(|| format!("{repo} has no published release on GitHub"))?;
+    // The page we land on names the repo as GitHub spells it now (after renames).
+    let base = page.split("/releases/tag/").next().unwrap_or_default().to_string();
+    let html = fetch(&format!("{base}/releases/expanded_assets/{raw_tag}"))?;
+    let assets = page_assets(&String::from_utf8_lossy(&html), raw_tag);
+    Ok(Release { version: clean(&decode(raw_tag)), page, assets })
 }
 
-/// Download links on a release's "expanded_assets" page.
-fn page_assets(html: &str, repo: &str, raw_tag: &str) -> Vec<Asset> {
-    let prefix = format!("href=\"/{repo}/releases/download/{raw_tag}/");
+/// Download links (and SHA-256 digests, when listed) on a release's "expanded_assets" page.
+fn page_assets(html: &str, raw_tag: &str) -> Vec<Asset> {
+    let marker = format!("/releases/download/{raw_tag}/");
     let mut out: Vec<Asset> = vec![];
-    for chunk in html.split(&prefix).skip(1) {
-        let Some(file) = chunk.split('"').next().filter(|f| !f.is_empty() && !f.contains('/')) else { continue };
-        let name = tag_from_redirect(&format!("/releases/tag/{file}")).unwrap_or_else(|| file.to_string());
-        if out.iter().all(|a| a.name != name) {
-            let url = format!("https://github.com/{repo}/releases/download/{raw_tag}/{file}");
-            out.push(Asset { name, url, sha256: None });
+    for (i, _) in html.match_indices("href=\"/") {
+        let href = &html[i + 6..];
+        let Some(path) = href.split('"').next() else { continue };
+        let Some((_, file)) = path.split_once(&marker) else { continue };
+        if file.is_empty() || file.contains('/') {
+            continue;
         }
+        let name = decode(file);
+        if out.iter().any(|a| a.name == name) {
+            continue;
+        }
+        // GitHub shows "Copy to clipboard digest for <name>" with value="sha256:<hex>".
+        let sha256 = html
+            .split_once(&format!("digest for {name}\""))
+            .and_then(|(_, rest)| rest.split_once("value=\"sha256:"))
+            .and_then(|(_, rest)| rest.split('"').next())
+            .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+            .map(str::to_lowercase);
+        out.push(Asset { name, url: format!("https://github.com{path}"), sha256 });
     }
     out
 }
@@ -70,21 +83,28 @@ fn github_api(repo: &str) -> Result<Release, String> {
 }
 
 /// Latest release version and page of "owner/repo", for checks.
-/// Reads the `releases/latest` redirect, which GitHub's hourly API limit doesn't cover,
-/// and only falls back to the API if that fails.
+/// Follows the `releases/latest` redirect (also through repo renames), which GitHub's
+/// hourly API limit doesn't cover, and only asks the API if that gives no answer.
 pub fn github_latest(repo: &str) -> Result<(String, String), String> {
-    let page = format!("https://github.com/{repo}/releases/latest");
-    match redirect_target(&page).map(|to| tag_from_redirect(&to)) {
-        Ok(Some(tag)) => Ok((clean(&tag), format!("https://github.com/{repo}/releases/tag/{tag}"))),
-        Ok(None) => Err(format!("{repo} has no published release on GitHub")),
-        Err(_) => github_api(repo).map(|r| (r.version, r.page)),
+    let page = final_url(&format!("https://github.com/{repo}/releases/latest"));
+    match page.as_deref().ok().and_then(raw_tag) {
+        Some(tag) => Ok((clean(&decode(tag)), page.clone().unwrap_or_default())),
+        None => github_api(repo).map(|r| (r.version, r.page)).map_err(|e| match page {
+            Ok(_) if e.contains("404") => format!("{repo} has no published release on GitHub"),
+            _ => e,
+        }),
     }
 }
 
-/// "https://github.com/o/r/releases/tag/v1.2%2B3" -> "v1.2+3".
-fn tag_from_redirect(url: &str) -> Option<String> {
-    let raw = url.split_once("/releases/tag/")?.1.split(['?', '#']).next()?;
-    let bytes = raw.as_bytes();
+/// The tag in "https://github.com/o/r/releases/tag/<tag>", still URL-encoded.
+fn raw_tag(url: &str) -> Option<&str> {
+    let t = url.split_once("/releases/tag/")?.1.split(['?', '#']).next()?;
+    (!t.is_empty()).then_some(t)
+}
+
+/// Undo URL encoding ("v1.2%2B3" -> "v1.2+3").
+fn decode(s: &str) -> String {
+    let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -100,7 +120,7 @@ fn tag_from_redirect(url: &str) -> Option<String> {
             }
         }
     }
-    String::from_utf8(out).ok().filter(|t| !t.is_empty())
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
 }
 
 /// A version string or number at a JSON pointer such as "/distros/linux-x86_64/version".
@@ -151,7 +171,7 @@ fn newest_in_primary(xml: &str, name: &str, arch: &str) -> Option<String> {
             let epoch = attr(p, "version", "epoch").filter(|e| e != "0" && !e.is_empty());
             Some(evr(epoch.as_deref(), &ver, rel.as_deref()))
         })
-        .max_by(|a, b| compare(a, b).unwrap_or(std::cmp::Ordering::Equal))
+        .max_by(|a, b| rpm_compare(a, b))
 }
 
 /// "epoch:version-release", leaving out a zero epoch and a missing release.
@@ -220,22 +240,39 @@ mod tests {
     #[test]
     fn reads_assets_from_release_page() {
         let html = r#"<a href="/o/r/releases/download/v1.1.3/r-v1.1.3.tar.gz" rel="nofollow">
-<a href="/o/r/releases/download/v1.1.3/App-x86_64.AppImage">x</a><a href="/o/r/releases/download/v1.1.3/App-x86_64.AppImage">"#;
-        let assets = page_assets(html, "o/r", "v1.1.3");
+<a href="/O/R/releases/download/v1.1.3/App-x86_64.AppImage">x</a>
+<span>sha256:aaaa</span><clipboard-copy aria-label="Copy to clipboard digest for App-x86_64.AppImage" type="button" value="sha256:7D389D5EC95EFCD280A59BB7BB93B2EDF568CE08345F78C7862901F42DDB307B">
+<a href="/o/r/releases/download/v1.1.3/App-x86_64.AppImage">"#;
+        let assets = page_assets(html, "v1.1.3");
         let names: Vec<&str> = assets.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["r-v1.1.3.tar.gz", "App-x86_64.AppImage"]);
-        assert_eq!(assets[1].url, "https://github.com/o/r/releases/download/v1.1.3/App-x86_64.AppImage");
-        assert!(assets[1].sha256.is_none());
+        assert_eq!(assets[1].url, "https://github.com/O/R/releases/download/v1.1.3/App-x86_64.AppImage");
+        assert_eq!(assets[1].sha256.as_deref(), Some("7d389d5ec95efcd280a59bb7bb93b2edf568ce08345f78c7862901f42ddb307b"));
+        assert!(assets[0].sha256.is_none());
     }
 
     #[test]
     fn reads_tags_from_redirects() {
-        assert_eq!(
-            tag_from_redirect("https://github.com/demoapps/demomusic/releases/tag/v0.18.0").as_deref(),
-            Some("v0.18.0")
-        );
-        assert_eq!(tag_from_redirect("https://github.com/o/r/releases/tag/v1.2%2Bb3").as_deref(), Some("v1.2+b3"));
-        assert_eq!(tag_from_redirect("https://github.com/o/r/releases"), None);
-        assert_eq!(tag_from_redirect(""), None);
+        assert_eq!(raw_tag("https://github.com/demoapps/demomusic/releases/tag/v0.18.0"), Some("v0.18.0"));
+        assert_eq!(raw_tag("https://github.com/o/r/releases/tag/v1.2%2Bb3?x=1"), Some("v1.2%2Bb3"));
+        assert_eq!(decode("v1.2%2Bb3"), "v1.2+b3");
+        assert_eq!(raw_tag("https://github.com/o/r/releases"), None);
+        assert_eq!(raw_tag(""), None);
+    }
+
+    #[test]
+    fn json_numbers_keep_their_digits() {
+        let v: serde_json::Value = serde_json::from_str(r#"{"version": 1.10}"#).unwrap();
+        match v.pointer("/version") {
+            Some(serde_json::Value::Number(n)) => assert_eq!(n.to_string(), "1.10"),
+            _ => panic!("not a number"),
+        }
+    }
+
+    #[test]
+    fn newest_uses_rpm_order() {
+        let xml = r#"<package type="rpm"><name>a</name><arch>noarch</arch><version epoch="0" ver="1.2" rel="10"/></package>
+<package type="rpm"><name>a</name><arch>noarch</arch><version epoch="0" ver="1.2.1" rel="1"/></package>"#;
+        assert_eq!(newest_in_primary(xml, "a", "x86_64").as_deref(), Some("1.2.1-1"));
     }
 }

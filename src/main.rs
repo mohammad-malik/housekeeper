@@ -301,6 +301,8 @@ fn get(cfg: &Config, name: &str) -> Result<(), String> {
             app.fix.as_deref().map(|f| format!(" To update: {f}")).unwrap_or_default()
         ));
     };
+    // Fail before downloading if the result couldn't be recorded or found again.
+    config::load_state()?;
     let release = upstream::github(repo)?;
     let suffix_l = suffix.to_lowercase();
     let asset = release
@@ -317,52 +319,75 @@ fn get(cfg: &Config, name: &str) -> Result<(), String> {
     } else {
         "other"
     };
+    let target = match (kind, &app.installed_appimage) {
+        // Install over the real file if the configured path is a symlink to it.
+        ("appimage", Some(p)) => Some(std::fs::canonicalize(expand(p)).unwrap_or_else(|_| expand(p))),
+        ("appimage", None) => {
+            return Err(format!(
+                "{} has no installed_appimage in sources.toml, so upcheck wouldn't find the AppImage after \
+                 installing it. Add e.g. installed_appimage = \"~/Applications/{}\"",
+                app.name,
+                file.to_string_lossy()
+            ));
+        }
+        _ => None,
+    };
 
-    let cache = config::cache_dir();
-    std::fs::create_dir_all(&cache).map_err(|e| format!("{}: {e}", cache.display()))?;
-    let tmp = cache.join(file);
-    let part = cache.join(format!("{}.part", file.to_string_lossy()));
-    println!("Downloading {} {} ({})", app.name, release.version, asset.name);
-    let downloaded = util::download_to(&asset.url, &part).and_then(|_| verify(&part, asset.sha256.as_deref(), kind));
-    if let Err(e) = downloaded.and_then(|_| std::fs::rename(&part, &tmp).map_err(|e| e.to_string())) {
-        let _ = std::fs::remove_file(&part);
-        return Err(e);
+    // A folder per run, so two `get`s at once never share a file.
+    let work = config::cache_dir().join(format!("get-{}", std::process::id()));
+    std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+    let result = get_into(app, &release.version, asset, file, kind, target.as_deref(), &work);
+    let _ = std::fs::remove_dir_all(&work);
+    result
+}
+
+fn get_into(
+    app: &App,
+    version: &str,
+    asset: &upstream::Asset,
+    file: &std::ffi::OsStr,
+    kind: &str,
+    target: Option<&Path>,
+    work: &Path,
+) -> Result<(), String> {
+    let tmp = work.join(file);
+    println!("Downloading {} {version} ({})", app.name, asset.name);
+    util::download_to(&asset.url, &tmp)?;
+    verify(&tmp, asset.sha256.as_deref(), kind)?;
+    match &asset.sha256 {
+        Some(_) => println!("Checksum matches the one GitHub lists."),
+        None => println!("GitHub lists no checksum for this file, so only its type was checked."),
     }
 
-    match kind {
-        "flatpak" => {
+    match (kind, target) {
+        ("flatpak", _) => {
             let scope = flatpak_scope(app.installed_flatpak.as_deref());
             println!("Installing with Flatpak ({})...", &scope[2..]);
             let tmp_s = tmp.to_str().ok_or("cache path is not valid UTF-8")?;
             let status = std::process::Command::new("flatpak")
                 .args(["install", scope, "-y", "--reinstall", "--bundle", tmp_s])
                 .status()
-                .map_err(|e| format!("could not start flatpak: {e}"));
-            let _ = std::fs::remove_file(&tmp);
-            if !status?.success() {
+                .map_err(|e| format!("could not start flatpak: {e}"))?;
+            if !status.success() {
                 return Err("flatpak install failed".into());
             }
-            config::save_state_version(&app.name, &release.version, None)?;
+            config::save_state_version(&app.name, version, None)?;
         }
-        "appimage" => {
-            let target = match &app.installed_appimage {
-                Some(p) => expand(p),
-                None => expand(cfg.appimage_dirs.first().map(String::as_str).unwrap_or("~/Applications")).join(file),
-            };
-            let result = replace_file(&tmp, &target);
-            let _ = std::fs::remove_file(&tmp);
-            if let Some(backup) = result? {
+        ("appimage", Some(target)) => {
+            if let Some(backup) = replace_file(&tmp, target)? {
                 println!("Old version kept at {}", backup.display());
             }
             println!("Installed {}", target.display());
-            config::save_state_version(&app.name, &release.version, Some(&target))?;
+            config::save_state_version(&app.name, version, Some(target))?;
         }
         _ => {
-            println!("Saved to {}. upcheck can't install this kind of file; install it by hand.", tmp.display());
+            let keep = config::cache_dir().join(file);
+            std::fs::rename(&tmp, &keep).map_err(|e| format!("{}: {e}", keep.display()))?;
+            println!("Saved to {}. upcheck can't install this kind of file; install it by hand.", keep.display());
             return Ok(());
         }
     }
-    println!("{} is now {}.", app.name, release.version);
+    println!("{} is now {version}.", app.name);
     Ok(())
 }
 
@@ -407,7 +432,7 @@ fn replace_file(new: &Path, target: &Path) -> Result<Option<PathBuf>, String> {
     let dir = target.parent().ok_or("bad install path")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let name = target.file_name().ok_or("bad install path")?.to_string_lossy().into_owned();
-    let staging = dir.join(format!(".{name}.upcheck-new"));
+    let staging = dir.join(format!(".{name}.upcheck-{}", std::process::id()));
     let stage = || -> std::io::Result<()> {
         std::fs::copy(new, &staging)?;
         std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))?;

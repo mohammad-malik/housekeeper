@@ -145,11 +145,11 @@ pub fn fetch_json(url: &str) -> Result<serde_json::Value, String> {
     serde_json::from_slice(&body).map_err(|e| format!("bad JSON from {url}: {e}"))
 }
 
-/// Where a URL redirects to, without following it (empty if it doesn't redirect).
-pub fn redirect_target(url: &str) -> Result<String, String> {
+/// The URL a page ends up at after following its redirects (HEAD requests only).
+pub fn final_url(url: &str) -> Result<String, String> {
     let args = [
-        "-fsS", "-I", "--proto", "=https", "--connect-timeout", "15", "--max-time", "20", "-A", UA, "-o", "/dev/null",
-        "-w", "%{redirect_url}", url,
+        "-fsSIL", "--max-redirs", "5", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "15",
+        "--max-time", "20", "-A", UA, "-o", "/dev/null", "-w", "%{url_effective}", url,
     ];
     run(25, "curl", &args).map(|s| s.trim().to_string()).map_err(|e| format!("{url}: {e}"))
 }
@@ -179,13 +179,108 @@ pub fn sha256(path: &Path) -> Result<String, String> {
     out.split_whitespace().next().map(str::to_lowercase).ok_or_else(|| "sha256sum printed nothing".into())
 }
 
-/// Strip whitespace and a leading `v` from a version string.
+/// Strip whitespace, a leading `v`, and a leading name such as "t3code-" or "release_"
+/// from a version string ("t3code-v0.1.15" -> "0.1.15").
 pub fn clean(v: &str) -> String {
     let v = v.trim();
-    v.strip_prefix(['v', 'V'])
-        .filter(|r| r.starts_with(|c: char| c.is_ascii_digit()))
-        .unwrap_or(v)
-        .to_string()
+    let strip_v = |s: &str| -> Option<String> {
+        let rest = s.strip_prefix(['v', 'V']).unwrap_or(s);
+        rest.starts_with(|c: char| c.is_ascii_digit()).then(|| rest.to_string())
+    };
+    if let Some(r) = strip_v(v) {
+        return r;
+    }
+    // "name-v1.2" / "name_1.2": the version starts after the last separator before a number.
+    v.match_indices(['-', '_', '/'])
+        .find_map(|(i, _)| strip_v(&v[i + 1..]))
+        .unwrap_or_else(|| v.to_string())
+}
+
+/// Does the version contain any number at all ("continuous", "latest" don't)?
+pub fn has_number(v: &str) -> bool {
+    v.chars().any(|c| c.is_ascii_digit())
+}
+
+/// RPM's own ordering of "[epoch:]version[-release]": epoch, then version, then release,
+/// each compared with rpmvercmp. Releases are only compared when both sides have one.
+pub fn rpm_compare(a: &str, b: &str) -> std::cmp::Ordering {
+    fn split(s: &str) -> (u64, &str, Option<&str>) {
+        let s = s.trim();
+        let (epoch, rest) = match s.split_once(':') {
+            Some((e, r)) if e.chars().all(|c| c.is_ascii_digit()) && !e.is_empty() => (e.parse().unwrap_or(0), r),
+            _ => (0, s),
+        };
+        match rest.rsplit_once('-') {
+            Some((v, r)) => (epoch, v, Some(r)),
+            None => (epoch, rest, None),
+        }
+    }
+    let (ea, va, ra) = split(a);
+    let (eb, vb, rb) = split(b);
+    ea.cmp(&eb).then_with(|| rpmvercmp(va, vb)).then_with(|| match (ra, rb) {
+        (Some(x), Some(y)) => rpmvercmp(x, y),
+        _ => Ordering::Equal,
+    })
+}
+
+/// rpm's segment comparison: digits beat letters, numbers compare as numbers,
+/// `~` sorts before anything (pre-releases), `^` after (post-release snapshots).
+pub fn rpmvercmp(a: &str, b: &str) -> Ordering {
+    if a == b {
+        return Ordering::Equal;
+    }
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
+    let sep = |c: &u8| !c.is_ascii_alphanumeric() && *c != b'~' && *c != b'^';
+    loop {
+        while a.first().is_some_and(sep) {
+            a = &a[1..];
+        }
+        while b.first().is_some_and(sep) {
+            b = &b[1..];
+        }
+        match (a.first(), b.first()) {
+            (Some(b'~'), Some(b'~')) => {
+                a = &a[1..];
+                b = &b[1..];
+                continue;
+            }
+            (Some(b'~'), _) => return Ordering::Less,
+            (_, Some(b'~')) => return Ordering::Greater,
+            (Some(b'^'), Some(b'^')) => {
+                a = &a[1..];
+                b = &b[1..];
+                continue;
+            }
+            (Some(b'^'), None) => return Ordering::Greater,
+            (None, Some(b'^')) => return Ordering::Less,
+            (Some(b'^'), _) => return Ordering::Less,
+            (_, Some(b'^')) => return Ordering::Greater,
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            _ => {}
+        }
+        let numeric = a[0].is_ascii_digit();
+        let take = |s: &[u8]| s.iter().take_while(|c| if numeric { c.is_ascii_digit() } else { c.is_ascii_alphabetic() }).count();
+        let (na, nb) = (take(a), take(b));
+        if nb == 0 {
+            // Different kinds of segment: a number is newer than letters.
+            return if numeric { Ordering::Greater } else { Ordering::Less };
+        }
+        let (sa, sb) = (&a[..na], &b[..nb]);
+        let ord = if numeric {
+            let trim = |s: &[u8]| -> Vec<u8> { s.iter().copied().skip_while(|c| *c == b'0').collect() };
+            let (ta, tb) = (trim(sa), trim(sb));
+            ta.len().cmp(&tb.len()).then_with(|| ta.cmp(&tb))
+        } else {
+            sa.cmp(sb)
+        };
+        if ord.is_ne() {
+            return ord;
+        }
+        a = &a[na..];
+        b = &b[nb..];
+    }
 }
 
 /// A version broken into the parts that decide its order.
@@ -324,5 +419,26 @@ mod tests {
     fn cleans_versions() {
         assert_eq!(clean(" v1.2 "), "1.2");
         assert_eq!(clean("version"), "version");
+        assert_eq!(clean("t3code-v0.1.15"), "0.1.15");
+        assert_eq!(clean("release_2.0"), "2.0");
+        assert_eq!(clean("continuous"), "continuous");
+        assert_eq!(clean("0.2026.12.02.08.21.stable_02"), "0.2026.12.02.08.21.stable_02");
+        assert!(!has_number("continuous"));
+    }
+
+    #[test]
+    fn rpm_order() {
+        assert_eq!(rpm_compare("1.2-10", "1.2.1-1"), Less);
+        assert_eq!(rpm_compare("1.2-1.fc45", "1.2.1-1.fc45"), Less);
+        assert_eq!(rpm_compare("1.2-9", "1.2.0-1"), Less);
+        assert_eq!(rpm_compare("1.2-2", "1.2-10"), Less);
+        assert_eq!(rpm_compare("1:1.0-1", "2.0-1"), Greater);
+        assert_eq!(rpm_compare("1.0~rc1-1", "1.0-1"), Less);
+        assert_eq!(rpm_compare("1.0^20260101-1", "1.0-1"), Greater);
+        assert_eq!(rpm_compare("1.0a-1", "1.0-1"), Greater);
+        assert_eq!(rpm_compare("1.0-1", "1.0.a-1"), Less);
+        assert_eq!(rpm_compare("v0.2026.12.02.08.21.stable_02-1", "v0.2026.12.02.08.21.stable_02-1"), Equal);
+        assert_eq!(rpm_compare("26.1201.41126-1", "26.1201.41126-2"), Less);
+        assert_eq!(rpm_compare("010", "10"), Equal);
     }
 }

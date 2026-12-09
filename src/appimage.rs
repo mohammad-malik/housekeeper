@@ -49,7 +49,13 @@ fn contains_version(data: &[u8], needle: &[u8]) -> bool {
         let before = i.checked_sub(1).map(|j| &data[j]);
         let after = data.get(i + needle.len());
         let before_ok = !(digit(before) || (before == Some(&b'.') && digit(i.checked_sub(2).map(|j| &data[j]))));
-        let after_ok = !(digit(after) || (after == Some(&b'.') && digit(data.get(i + needle.len() + 1))));
+        let next = data.get(i + needle.len() + 1);
+        // Not followed by more version: "0.31.0" must not match "0.31.0.2" or "0.31.0-beta.1".
+        let tail = data.get(i + needle.len() + 1..).unwrap_or_default();
+        let pre = ["alpha", "beta", "rc", "pre", "dev", "preview", "nightly", "canary"]
+            .iter()
+            .any(|w| tail.len() >= w.len() && tail[..w.len()].eq_ignore_ascii_case(w.as_bytes()));
+        let after_ok = !(digit(after) || (after == Some(&b'.') && digit(next)) || (matches!(after, Some(b'-' | b'~')) && pre));
         before_ok && after_ok
     })
 }
@@ -239,6 +245,11 @@ mod tests {
         assert!(!contains_version(b"v0.31.01 ", b"0.31.0"));
         assert!(!contains_version(b"v0.31.0.2 ", b"0.31.0"));
         assert!(!contains_version(b"1.0.31.0 ", b"0.31.0"));
+        assert!(!contains_version(b"v2.0-beta.1 ", b"2.0"));
+        assert!(!contains_version(b"v2.0~rc1 ", b"2.0"));
+        assert!(contains_version(b"v2.0-x86_64", b"2.0"));
+        assert!(!contains_version(b"v2.0-RC1", b"2.0"));
+        assert!(contains_version(b"v2.0-1 ", b"2.0"));
         assert!(contains_version(b"0.131.0+g4f9ec1e\0", b"0.131.0+g4f9ec1e"));
         assert!(!contains_version(b"x", b""));
     }

@@ -27,7 +27,8 @@ pub fn flatpak(claimed: &HashSet<String>, ignore: &HashSet<String>) -> Vec<Row> 
                 continue;
             }
         };
-        if list.trim().is_empty() {
+        // Nothing at all installed this way (apps or runtimes): skip the scope.
+        if list.trim().is_empty() && run(30, "flatpak", &["list", scope, "--columns=application"]).is_ok_and(|l| l.trim().is_empty()) {
             continue;
         }
         // Remotes Flatpak can pull from. Anything else (sideloaded bundles, deleted remotes) can't update.
@@ -131,23 +132,24 @@ pub fn rpm_ostree() -> Vec<Row> {
         Err(e) => return vec![Row::error(name, "system", e)],
     };
     let deployments = status["deployments"].as_array().cloned().unwrap_or_default();
-    let find = |key: &str| deployments.iter().find(|d| d[key] == true).cloned();
-    let Some(booted) = find("booted") else {
+    let Some(booted) = deployments.iter().find(|d| d["booted"] == true).cloned() else {
         return vec![Row::error(name, "system", "rpm-ostree reports no booted deployment")];
     };
-    let staged = find("staged");
+    let staged = pending(&deployments);
     let version = |d: &serde_json::Value| d["version"].as_str().map(str::to_string);
     let fix = if have("ujust") { "ujust update" } else { "rpm-ostree upgrade" };
 
     // Image-based systems (Bazzite, Bluefin...): `rpm-ostree upgrade --check` misses new
     // images, so ask the registry directly and compare digests.
-    if let (Some(reference), Some(digest)) =
-        (booted["container-image-reference"].as_str(), booted["container-image-reference-digest"].as_str())
-    {
-        if let (Some(image), true) = (reference.split_once("docker://").map(|(_, r)| r), have("skopeo")) {
-            let staged = staged.as_ref().and_then(|s| {
-                let d = s["container-image-reference-digest"].as_str()?.to_string();
-                Some(Image { digest: d, version: version(s) })
+    if let Some(image) = booted["container-image-reference"].as_str().and_then(registry_image) {
+        if have("skopeo") {
+            let Some(digest) = booted["container-image-reference-digest"].as_str().filter(|d| !d.is_empty()) else {
+                return vec![Row::error(name, "system", "rpm-ostree doesn't list the running image's digest")];
+            };
+            let staged = staged.as_ref().map(|s| Image {
+                // A pending deployment without a digest (packages only) keeps the booted image.
+                digest: s["container-image-reference-digest"].as_str().unwrap_or(digest).to_string(),
+                version: version(s),
             });
             let booted = Image { digest: digest.to_string(), version: version(&booted) };
             return vec![image_check(name, image, &booted, staged.as_ref(), fix)];
@@ -185,6 +187,37 @@ pub fn rpm_ostree() -> Vec<Row> {
     vec![row]
 }
 
+/// The deployment the next boot will use, if it isn't the running one: a staged
+/// deployment, or a finalized one listed first (rpm-ostree lists the next boot first).
+fn pending(deployments: &[serde_json::Value]) -> Option<serde_json::Value> {
+    deployments
+        .iter()
+        .find(|d| d["staged"] == true)
+        .or_else(|| deployments.first().filter(|d| d["booted"] != true))
+        .cloned()
+}
+
+/// The registry image in an rpm-ostree image reference, e.g.
+/// "ostree-image-signed:docker://ghcr.io/ublue-os/bazzite:stable" or
+/// "ostree-unverified-registry:ghcr.io/ublue-os/bazzite:stable" -> "ghcr.io/ublue-os/bazzite:stable".
+fn registry_image(reference: &str) -> Option<&str> {
+    if let Some((_, image)) = reference.split_once("docker://") {
+        return Some(image);
+    }
+    let rest = reference
+        .strip_prefix("ostree-unverified-registry:")
+        .or_else(|| reference.strip_prefix("ostree-image-signed:registry:"))
+        .or_else(|| reference.strip_prefix("ostree-unverified-image:registry:"))
+        .or_else(|| reference.strip_prefix("ostree-remote-registry:").and_then(|r| r.split_once(':').map(|(_, i)| i)))
+        .or_else(|| {
+            reference
+                .strip_prefix("ostree-remote-image:")
+                .and_then(|r| r.split_once(':'))
+                .and_then(|(_, i)| i.strip_prefix("registry:"))
+        });
+    rest.filter(|i| !i.is_empty())
+}
+
 /// Is a new system deployment waiting for a restart? Layered RPMs installed into it
 /// only show up in `rpm -q` after that restart.
 pub fn restart_pending() -> bool {
@@ -192,7 +225,7 @@ pub fn restart_pending() -> bool {
         && run(30, "rpm-ostree", &["status", "--json"])
             .ok()
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .and_then(|v| v["deployments"].as_array().map(|d| d.iter().any(|x| x["staged"] == true)))
+            .and_then(|v| v["deployments"].as_array().map(|d| pending(d).is_some()))
             .unwrap_or(false)
 }
 
@@ -246,7 +279,7 @@ fn image_status(row: &mut Row, remote: &str, remote_version: Option<String>, boo
     }
     row.latest = remote_version.or_else(|| Some("newer image".into()));
     row.fix = Some(fix.into());
-    if staged.is_some() {
+    if staged.is_some_and(|s| s.digest != booted.digest) {
         row.note = Some("The update waiting for a restart is already out of date.".into());
     } else if row.latest == row.installed {
         row.note = Some("same version number, newer build".into());
@@ -341,14 +374,14 @@ fn distrobox_one(name: &str) -> Row {
         Err(e) => return Row::error(label, kind, e),
     };
     let text = String::from_utf8_lossy(&out.stdout);
-    let pkgs = match box_packages(&text) {
-        Ok(p) => p,
-        Err(e) => return Row::error(label, kind, e),
-    };
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Row::error(label, kind, err.trim().lines().last().unwrap_or("check failed").to_string());
     }
+    let pkgs = match box_packages(&text) {
+        Ok(p) => p,
+        Err(e) => return Row::error(label, kind, e),
+    };
     let mut row = Row::new(label, kind);
     if pkgs.is_empty() {
         row.status = Status::UpToDate;
@@ -501,6 +534,31 @@ mod tests {
 
         let row = status("sha256:new", None);
         assert_eq!(row.fix.as_deref(), Some("ujust update"));
+    }
+
+    #[test]
+    fn finds_pending_deployments() {
+        let d = |staged: bool, booted: bool| serde_json::json!({"staged": staged, "booted": booted});
+        assert!(pending(&[d(true, false), d(false, true)]).is_some());
+        assert!(pending(&[d(false, false), d(false, true)]).is_some()); // finalized, not staged
+        assert!(pending(&[d(false, true), d(false, false)]).is_none()); // second one is the rollback
+    }
+
+    #[test]
+    fn reads_image_references() {
+        assert_eq!(registry_image("ostree-image-signed:docker://ghcr.io/ublue-os/bazzite:stable"), Some("ghcr.io/ublue-os/bazzite:stable"));
+        assert_eq!(registry_image("ostree-unverified-registry:ghcr.io/a/b:c"), Some("ghcr.io/a/b:c"));
+        assert_eq!(registry_image("ostree-remote-registry:fedora:quay.io/a/b:c"), Some("quay.io/a/b:c"));
+        assert_eq!(registry_image("ostree-image-signed:registry:ghcr.io/a/b"), Some("ghcr.io/a/b"));
+        assert_eq!(registry_image("fedora:fedora/45/x86_64/silverblue"), None);
+    }
+
+    #[test]
+    fn package_only_staging_is_not_called_out_of_date() {
+        let same = img("sha256:old", "45.20261205");
+        let row = status("sha256:new", Some(&same));
+        assert_eq!(row.fix.as_deref(), Some("ujust update"));
+        assert_eq!(row.note, None);
     }
 
     #[test]
