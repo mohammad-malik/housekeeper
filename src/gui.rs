@@ -83,7 +83,7 @@ const DARK: Pal = Pal {
     card: hex(0x25292f),
     card_hover: hex(0x2b3037),
     border: hex(0x343a42),
-    btn_border: hex(0x4b525c),
+    btn_border: hex(0x6b7480),
     chip: hex(0x30353d),
     text: hex(0xe9ebee),
     dim: hex(0xa7aeb8),
@@ -106,7 +106,7 @@ const LIGHT: Pal = Pal {
     card: hex(0xffffff),
     card_hover: hex(0xf9fafb),
     border: hex(0xdfe3e8),
-    btn_border: hex(0xa3abb5),
+    btn_border: hex(0x8a929d),
     chip: hex(0xeef0f3),
     text: hex(0x1b1f24),
     dim: hex(0x56606c),
@@ -181,9 +181,18 @@ fn setup_style(ctx: &egui::Context) {
             s.spacing.icon_width_inner = 10.0;
             s.spacing.icon_spacing = 8.0;
             s.spacing.tooltip_width = 360.0;
-            // A scroll bar that is always visible, so it's clear the list goes on.
-            s.spacing.scroll = egui::style::ScrollStyle::solid();
-            s.spacing.scroll.bar_width = 8.0;
+            // A thin scroll handle that stays faintly visible at rest, so it's clear the list goes on,
+            // and widens on hover. Its room is kept free, so it never covers a card.
+            let sc = &mut s.spacing.scroll;
+            *sc = egui::style::ScrollStyle::floating();
+            sc.bar_width = 8.0;
+            sc.floating_width = 4.0;
+            sc.floating_allocated_width = 12.0;
+            sc.dormant_handle_opacity = 0.3;
+            sc.active_handle_opacity = 0.5;
+            sc.interact_handle_opacity = 0.7;
+            sc.active_background_opacity = 0.0;
+            sc.interact_background_opacity = 0.4;
 
             let v = &mut s.visuals;
             v.panel_fill = p.bg;
@@ -229,8 +238,8 @@ enum Job {
     Queued,
     Running,
     Done,
-    /// Holds the last line of output, shown under the row.
-    Failed(String),
+    /// A plain-language reason for the row, and where the full output starts in the log.
+    Failed { reason: &'static str, log_at: usize },
     Launched,
 }
 
@@ -265,16 +274,25 @@ struct Gui {
     /// Kind, time (HH:MM) and text of each line.
     log: Vec<(LogKind, String, String)>,
     log_open: bool,
-    /// The app whose log entry was asked for; the log stops following new lines while set.
-    log_focus: Option<String>,
+    /// The log entry asked for (an index into `log`); the log stops following new lines while set.
+    log_focus: Option<usize>,
     /// Scroll to `log_focus` on the next frame.
     log_scroll: bool,
+    /// The log's list was drawn last frame, so it knows its height and can scroll anywhere.
+    log_ready: bool,
+    /// The row whose log was opened: kept in view once the log panel has taken its room.
+    row_scroll_next: Option<String>,
+    row_scroll: Option<String>,
+    /// The one app "Update all" would run: its own button becomes the primary one.
+    solo: Option<String>,
     checked_at: Option<String>,
     /// `UPCHECK_GUI_DEMO=1` (or `=states`, `=log`, `=checking`, `=error`, `=clean`): fake rows and jobs.
     /// Nothing is run or installed.
     demo: Option<String>,
     /// `UPCHECK_GUI_SHOT=file.ppm`: save the window to a file once the check is done, then quit.
     shot: Option<String>,
+    /// When the window first had something to show, so the screenshot waits for it to settle.
+    shot_ready_at: Option<f64>,
 }
 
 impl Gui {
@@ -296,9 +314,14 @@ impl Gui {
             log_open: false,
             log_focus: None,
             log_scroll: false,
+            log_ready: false,
+            row_scroll_next: None,
+            row_scroll: None,
+            solo: None,
             checked_at: None,
             demo: std::env::var("UPCHECK_GUI_DEMO").ok().filter(|v| !v.is_empty() && v != "0"),
             shot: std::env::var("UPCHECK_GUI_SHOT").ok().filter(|v| !v.is_empty()),
+            shot_ready_at: None,
         }
     }
 
@@ -364,7 +387,7 @@ impl Gui {
                             // Keep running jobs, and failures or terminal hand-offs for apps that still need it.
                             self.jobs.retain(|name, j| match j {
                                 Job::Queued | Job::Running => true,
-                                Job::Failed(_) | Job::Launched => {
+                                Job::Failed { .. } | Job::Launched => {
                                     rows.iter().any(|r| &r.name == name && matches!(r.status, Status::Update | Status::NotInstalled))
                                 }
                                 Job::Done => false,
@@ -374,7 +397,12 @@ impl Gui {
                             self.checked_at = Some(now());
                             if matches!(self.demo.as_deref(), Some("states" | "log")) && self.log.is_empty() {
                                 demo::preset(&mut self.jobs, &mut self.log, &mut self.batch);
-                                self.log_open = self.demo.as_deref() == Some("log");
+                                // `=log` shows the log as "Show log" leaves it: open at the failure.
+                                if self.demo.as_deref() == Some("log") {
+                                    self.log_open = true;
+                                    self.log_focus = self.log.iter().position(|(k, _, _)| *k == LogKind::Failed);
+                                    self.log_scroll = true;
+                                }
                             }
                         }
                         Err(e) => self.error = Some(e),
@@ -396,13 +424,10 @@ impl Gui {
                         (false, false) => "failed to update",
                     };
                     let kind = if ok { LogKind::Done } else { LogKind::Failed };
+                    let log_at = self.log.len();
                     self.log.push((kind, now(), format!("{name} {word}")));
                     self.log.extend(output.lines().map(|l| (LogKind::Output, String::new(), l.to_string())));
-                    let job = if ok {
-                        Job::Done
-                    } else {
-                        Job::Failed(output.lines().last().unwrap_or("no output").trim().to_string())
-                    };
+                    let job = if ok { Job::Done } else { Job::Failed { reason: failure_reason(&output), log_at } };
                     self.jobs.insert(name, job);
                     if !self.jobs.values().any(Job::active) {
                         recheck = true;
@@ -418,8 +443,12 @@ impl Gui {
     /// Debug: write the window to `UPCHECK_GUI_SHOT` (PPM) a moment after the first check, then exit.
     fn maybe_screenshot(&mut self, ctx: &egui::Context) {
         let delay: f64 = std::env::var("UPCHECK_GUI_SHOT_AFTER").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
-        let ready = (self.checked_at.is_some() || self.error.is_some() || self.demo.as_deref() == Some("checking"))
-            && ctx.input(|i| i.time) > delay + 0.5;
+        let t = ctx.input(|i| i.time);
+        if self.checked_at.is_some() || self.error.is_some() || self.demo.as_deref() == Some("checking") {
+            self.shot_ready_at.get_or_insert(t);
+        }
+        // Half a second after the content arrives, so panels have settled at their final size.
+        let ready = self.shot_ready_at.is_some_and(|at| t > at + 0.5) && t > delay + 0.5;
         if !ready {
             if self.shot.is_some() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(200));
@@ -454,10 +483,18 @@ impl Gui {
         let unverified = self.rows.iter().filter(|r| matches!(r.status, Status::Error | Status::Unknown | Status::NoSource)).count();
         let first_check = self.checking && self.rows.is_empty() && self.error.is_none();
         let busy = self.busy();
+        // Re-checking right after updates ran: confirming they took.
+        let verifying = self.checking && !first_check && !busy && self.jobs.values().any(|j| *j == Job::Done);
+        let failed = self.jobs.values().filter(|j| matches!(j, Job::Failed { .. })).count();
+        let is_install = |name: &str| self.rows.iter().any(|r| r.name == name && r.status == Status::NotInstalled);
+        let current = self.jobs.iter().find(|(_, j)| **j == Job::Running).map(|(n, _)| n.clone()).unwrap_or_default();
+        let doing = if is_install(&current) { "Installing" } else { "Updating" };
 
         // Tile, title and subtitle for the current state.
-        let (tile_fill, tile_icon, icon_color) = if first_check {
+        let (tile_fill, tile_icon, icon_color) = if first_check || verifying {
             (p.chip, Icon::Spinner, p.dim)
+        } else if busy {
+            (p.accent, Icon::Spinner, p.on_accent)
         } else if self.error.is_some() {
             (p.err, Icon::Alert, p.on_status)
         } else if pending > 0 {
@@ -469,6 +506,8 @@ impl Gui {
         };
         let title = if first_check {
             "Checking for updates…".to_string()
+        } else if verifying {
+            "Verifying updates…".to_string()
         } else if self.error.is_some() {
             "Couldn't check for updates".to_string()
         } else if pending > 0 {
@@ -481,13 +520,14 @@ impl Gui {
         let total = self.rows.len();
         let t = self.checked_at.clone().unwrap_or_default();
         let subtitle = if busy {
-            let current = self.jobs.iter().find(|(_, j)| **j == Job::Running).map(|(n, _)| n.clone()).unwrap_or_default();
             let (done, all) = self.batch;
             if all > 1 {
-                format!("Updating {current} ({} of {all})…", (done + 1).min(all))
+                format!("{doing} {current} ({} of {all})…", (done + 1).min(all))
             } else {
-                format!("Updating {current}…")
+                format!("{doing} {current}…")
             }
+        } else if verifying {
+            "Making sure the new versions are in place".to_string()
         } else if self.checking && !first_check {
             "Checking again…".to_string()
         } else if first_check {
@@ -505,6 +545,18 @@ impl Gui {
         } else {
             format!("{} checked at {t}", plural(total, "app"))
         };
+        // Failures stay visible in the header, in red, until the next check clears them.
+        let mut sub = LayoutJob::simple_singleline(subtitle, font(13.0, ""), p.dim);
+        if failed > 0 {
+            let what = match self.jobs.iter().find(|(_, j)| matches!(j, Job::Failed { .. })) {
+                Some((n, _)) if failed == 1 && is_install(n) => "1 install failed".to_string(),
+                _ => format!("{} failed", plural(failed, "update")),
+            };
+            sub.append(&format!("  ·  {what}"), 0.0, egui::TextFormat { font_id: font(13.0, MEDIUM), color: p.err, ..Default::default() });
+        }
+        let n = background.len();
+        // One app to run: its row's own button is the primary one, so the header needs none.
+        let header_primary = n > 1 && !busy;
 
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(46.0, 46.0), Sense::hover());
@@ -514,13 +566,10 @@ impl Gui {
 
             // Buttons on the right, title takes the rest.
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let n = background.len();
                 if busy {
-                    button(ui, "Updating…", Some(Icon::Spinner), Kind::Busy, false);
-                } else if n > 0 {
-                    let label = if n == 1 {
-                        format!("Update {}", elide(&background[0].0, 18))
-                    } else if n == pending {
+                    button(ui, &format!("{doing}…"), Some(Icon::Spinner), Kind::Busy, false);
+                } else if header_primary {
+                    let label = if n == pending {
                         "Update all".to_string()
                     } else {
                         format!("Update {}", plural(n, "app"))
@@ -547,9 +596,17 @@ impl Gui {
                     let (icon, label, kind) =
                         if self.checking { (Icon::Spinner, "Checking…", Kind::Busy) } else { (Icon::Refresh, "Check again", Kind::Secondary) };
                     // In a narrow window this button shrinks to its icon so the title keeps room.
-                    let shown = if ctx.content_rect().width() < 680.0 { "" } else { label };
+                    let limit = if header_primary || busy { 740.0 } else { 680.0 };
+                    let shown = if ctx.content_rect().width() < limit { "" } else { label };
                     let r = button_for(ui, shown, label, Some(icon), kind, !busy);
-                    let r = if busy { r.on_hover_text("Available when the updates finish.") } else { r.on_hover_text("Check every app again (F5)") };
+                    let tip = if busy {
+                        "Available when the updates finish."
+                    } else if self.checking {
+                        "Checking for updates…"
+                    } else {
+                        "Check every app again (F5)"
+                    };
+                    let r = r.on_hover_text(tip);
                     if r.clicked() {
                         self.check_again(&ctx);
                     }
@@ -564,7 +621,7 @@ impl Gui {
                             count_badge(ui, pending, p.accent, p.on_accent, &plural(pending, "update"));
                         }
                     });
-                    ui.add(egui::Label::new(RichText::new(subtitle).size(13.0).color(p.dim)).truncate());
+                    ui.add(egui::Label::new(sub).truncate());
                 });
             });
         });
@@ -583,7 +640,7 @@ impl Gui {
             // While the error banner shows, its own button replaces this link.
             let show_link = self.error.is_none();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if show_link && link_button(ui, "Edit tracked apps", p.link, true).on_hover_text(format!("Opens {}", config::config_path().display())).clicked() {
+                if show_link && link_button(ui, "Edit tracked apps", p.link, true, 13.5).on_hover_text(format!("Opens {}", config::config_path().display())).clicked() {
                     self.open_config();
                 }
             });
@@ -645,16 +702,20 @@ impl Gui {
             let shared = list.len() > 1 && list[0].note.is_some() && list.iter().all(|r| r.note == list[0].note);
             let any_note = list.iter().any(|r| r.note.is_some());
             let (hint, hint_color) = match &list[0].note {
-                Some(n) if shared => (n.as_str(), if status == Status::Error { p.err } else { p.dim }),
-                _ if any_note && status != Status::NoSource => ("", p.dim),
-                _ => (hint, p.dim),
+                // "No update source" always says how to add one.
+                Some(n) if shared && status == Status::NoSource => (format!("{n} {hint}"), p.dim),
+                Some(n) if shared => (n.clone(), if status == Status::Error { p.err } else { p.dim }),
+                _ if any_note && status != Status::NoSource => (String::new(), p.dim),
+                _ => (hint.to_string(), p.dim),
             };
             let count = if status == Status::Update { 0 } else { list.len() };
-            section_header(ui, title, count, hint, hint_color);
+            section_header(ui, title, count, &hint, hint_color);
             // Rows with nothing to do are drawn smaller.
             let compact = status == Status::Error;
+            // One action column per section, as wide as its widest button, so versions line up.
+            let slot = list.iter().map(|r| self.slot_width(ui, r)).fold(0.0, f32::max);
             for row in list {
-                self.row_ui(ui, row, compact, !shared);
+                self.row_ui(ui, row, compact, !shared, slot);
                 ui.add_space(if compact { 4.0 } else { 6.0 });
             }
         }
@@ -670,7 +731,7 @@ impl Gui {
             if open {
                 ui.add_space(6.0);
                 for row in ok {
-                    self.row_ui(ui, row, true, false);
+                    self.row_ui(ui, row, true, false, 0.0);
                     ui.add_space(4.0);
                 }
             }
@@ -678,7 +739,7 @@ impl Gui {
         ui.add_space(16.0);
     }
 
-    fn row_ui(&mut self, ui: &mut Ui, row: &Row, compact: bool, show_note: bool) {
+    fn row_ui(&mut self, ui: &mut Ui, row: &Row, compact: bool, show_note: bool, slot: f32) {
         let p = pal(ui);
         let margin = if compact { Margin::symmetric(12, 7) } else { Margin::symmetric(14, 12) };
         let mut card = egui::Frame::new()
@@ -692,31 +753,35 @@ impl Gui {
             ui.set_width(ui.available_width());
             let narrow = ui.available_width() < 560.0;
             let badge = if compact { 26.0 } else { 38.0 };
+            let name_font = font(if compact { 14.0 } else { 15.0 }, MEDIUM);
+            let name_w = ui.painter().layout_no_wrap(row.name.clone(), name_font.clone(), p.text).size().x;
+            let done = self.jobs.get(&row.name) == Some(&Job::Done);
             ui.horizontal(|ui| {
                 kind_badge(ui, row, badge);
                 ui.add_space(4.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if !compact {
-                        // A fixed slot keeps versions and buttons in straight columns.
-                        if narrow {
-                            // Small window: the action takes only the room it needs, so names keep theirs.
-                            ui.allocate_ui_with_layout(vec2(196.0, badge), Layout::right_to_left(Align::Center), |ui| self.action_ui(ui, row));
-                        } else {
-                            // `new_child` draws into the slot without moving this row's cursor again.
-                            let (_, slot) = ui.allocate_space(vec2(196.0, badge));
-                            let mut child = ui.new_child(UiBuilder::new().max_rect(slot).layout(Layout::right_to_left(Align::Center)));
-                            self.action_ui(&mut child, row);
-                        }
+                    if slot > 0.0 {
+                        // A fixed slot per section keeps versions and buttons in straight columns.
+                        // `new_child` draws into it without moving this row's cursor again.
+                        let (_, s) = ui.allocate_space(vec2(slot, badge));
+                        let mut child = ui.new_child(UiBuilder::new().max_rect(s).layout(Layout::right_to_left(Align::Center)));
+                        self.action_ui(&mut child, row);
                         ui.add_space(6.0);
                     }
-                    version_ui(ui, row, narrow, self.jobs.get(&row.name) == Some(&Job::Done));
+                    // Versions get what the name doesn't need.
+                    let room = ui.available_width() - name_w.min(if narrow { 120.0 } else { 150.0 }) - 24.0;
+                    version_ui(ui, row, narrow, done, room);
                     ui.add_space(4.0);
-                    let name = RichText::new(&row.name).font(font(if compact { 14.0 } else { 15.0 }, MEDIUM)).color(p.text);
+                    let name = RichText::new(&row.name).font(name_font).color(p.text);
                     let kind = RichText::new(kind_label(&row.kind)).size(12.0).color(p.dim);
                     if compact {
-                        // One line: name, then where it came from.
+                        // One line: name, then where it came from. A long name leaves room for the source.
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add(egui::Label::new(name).truncate());
+                            let cap = ui.available_width() * 0.65;
+                            ui.scope(|ui| {
+                                ui.set_max_width(cap);
+                                ui.add(egui::Label::new(name).truncate());
+                            });
                             ui.add(egui::Label::new(kind).truncate());
                         });
                     } else {
@@ -737,27 +802,34 @@ impl Gui {
                 });
             }
             match self.jobs.get(&row.name).cloned() {
-                Some(Job::Failed(msg)) => {
+                Some(Job::Failed { reason, log_at }) => {
                     ui.horizontal(|ui| {
                         ui.add_space(indent);
-                        let w = (ui.available_width() - 80.0).max(40.0);
+                        let what = if row.status == Status::NotInstalled { "Install failed" } else { "Update failed" };
+                        let w = (ui.available_width() - 70.0).max(40.0);
                         ui.scope(|ui| {
                             ui.set_max_width(w);
-                            ui.add(egui::Label::new(RichText::new(format!("Update failed: {msg}")).size(12.5).color(p.err)).truncate());
+                            ui.add(egui::Label::new(RichText::new(format!("{what}: {reason}")).size(12.5).color(p.err)).truncate());
                         });
-                        let r = link_button(ui, "Show log", p.link, false);
+                        let r = link_button(ui, "Show log", p.link, false, 12.5);
                         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, format!("Show the log for {}", row.name)));
                         if r.clicked() {
                             self.log_open = true;
-                            self.log_focus = Some(row.name.clone());
+                            self.log_focus = Some(log_at);
                             self.log_scroll = true;
+                            self.row_scroll_next = Some(row.name.clone());
                         }
                     });
                 }
                 Some(Job::Launched) => {
+                    let hint = if self.busy() {
+                        "Finish in the terminal. The list refreshes when the other updates finish."
+                    } else {
+                        "Finish in the terminal, then press Check again."
+                    };
                     ui.horizontal(|ui| {
                         ui.add_space(indent);
-                        ui.label(RichText::new("Finish in the terminal, then press Check again.").size(12.5).color(p.dim));
+                        ui.add(egui::Label::new(RichText::new(hint).size(12.5).color(p.dim)).wrap());
                     });
                 }
                 _ => {}
@@ -768,39 +840,56 @@ impl Gui {
             card.frame.fill = p.card_hover;
             card.frame.stroke = Stroke::new(1.0, p.faint.gamma_multiply(0.5));
         }
-        card.end(ui);
+        let r = card.end(ui);
+        // Its log just opened below: keep the row in view.
+        if self.row_scroll.as_deref() == Some(row.name.as_str()) {
+            r.scroll_to_me(None);
+        }
+    }
+
+    /// What the action column shows: icon, text, and a colour when it's a status rather than a button.
+    fn action_view(&self, row: &Row, p: &Pal) -> Option<(Icon, String, Option<Color32>)> {
+        if matches!(row.status, Status::UpToDate | Status::Error) {
+            return None;
+        }
+        let install = row.status == Status::NotInstalled;
+        let status = |icon, text: &str, color| Some((icon, text.to_string(), Some(color)));
+        match self.jobs.get(&row.name) {
+            Some(Job::Queued) => status(Icon::Clock, "Waiting…", p.dim),
+            Some(Job::Running) => status(Icon::Spinner, if install { "Installing…" } else { "Updating…" }, p.accent_fg),
+            Some(Job::Done) => status(Icon::Check, if install { "Installed" } else { "Updated" }, p.ok),
+            Some(Job::Launched) => status(Icon::Terminal, "Opened in terminal", p.dim),
+            Some(Job::Failed { .. }) => button_view(row, true).map(|(i, t)| (i, t, None)),
+            None => button_view(row, false).map(|(i, t)| (i, t, None)),
+        }
+    }
+
+    /// Width of a row's action column: room for what it shows now and for its button,
+    /// so the column doesn't jump as a job moves through its states.
+    fn slot_width(&self, ui: &Ui, row: &Row) -> f32 {
+        let p = pal(ui);
+        let measure = |t: &str, f: FontId| ui.painter().layout_no_wrap(t.to_string(), f, p.text).size().x;
+        let button = |t: &str| measure(t, font(14.0, SEMIBOLD)) + 50.0;
+        let now = match self.action_view(row, &p) {
+            Some((_, t, Some(_))) => measure(&t, font(13.5, MEDIUM)) + 22.0,
+            Some((_, t, None)) => button(&t),
+            None => return 0.0,
+        };
+        let idle = button_view(row, false).map_or(0.0, |(_, t)| button(&t));
+        (now.max(idle) + 2.0).min(196.0)
     }
 
     /// The button (or job status) at the right end of a row.
     fn action_ui(&mut self, ui: &mut Ui, row: &Row) {
         let p = pal(ui);
-        if matches!(row.status, Status::UpToDate | Status::Error) {
+        let Some((icon, label, status)) = self.action_view(row, &p) else { return };
+        let name = &row.name;
+        if let Some(color) = status {
+            status_label(ui, icon, color, &label, &format!("{name} {}", label.to_lowercase()));
             return;
         }
         let busy = self.busy();
-        let name = &row.name;
-        match self.jobs.get(name).cloned() {
-            Some(Job::Queued) => {
-                status_label(ui, Icon::Clock, p.dim, "Waiting…");
-                return;
-            }
-            Some(Job::Running) => {
-                status_label(ui, Icon::Spinner, p.accent_fg, "Updating…");
-                return;
-            }
-            Some(Job::Done) => {
-                status_label(ui, Icon::Check, p.ok, if row.status == Status::NotInstalled { "Installed" } else { "Updated" });
-                return;
-            }
-            Some(Job::Launched) => {
-                status_label(ui, Icon::Terminal, p.dim, "Opened in terminal");
-                return;
-            }
-            Some(Job::Failed(_)) | None => {}
-        }
-        let failed = matches!(self.jobs.get(name), Some(Job::Failed(_)));
-        let install = row.status == Status::NotInstalled;
-        let verb = if install { "Install" } else { "Update" };
+        let verb = if row.status == Status::NotInstalled { "Install" } else { "Update" };
         let hover = row.fix.clone().unwrap_or_default();
         // Screen readers get the full versions, which the pill may shorten.
         let versions = match (row.installed.as_deref(), row.latest.as_deref()) {
@@ -810,22 +899,16 @@ impl Gui {
         };
         match row.action() {
             Action::Run(cmd) => {
-                let (label, icon) = if failed {
-                    ("Retry", Icon::Refresh)
-                } else if install {
-                    ("Install", Icon::Plus)
-                } else {
-                    ("Update", Icon::Download)
-                };
-                let r = button_for(ui, label, &format!("{label} {name}{versions}"), Some(icon), Kind::Secondary, !busy);
+                // The only app "Update all" would run gets the primary button here instead.
+                let kind = if self.solo.as_deref() == Some(name.as_str()) { Kind::Primary } else { Kind::Secondary };
+                let r = button_for(ui, &label, &format!("{label} {name}{versions}"), Some(icon), kind, !busy);
                 let r = if busy { r.on_hover_text("Wait for the current update to finish.") } else { r.on_hover_text(format!("Runs in the background:\n{hover}")) };
                 if r.clicked() {
                     self.start_jobs(ui.ctx(), vec![(name.clone(), with_self(&cmd))]);
                 }
             }
             Action::Terminal(cmd) => {
-                let label = format!("{verb} in terminal");
-                let r = button_for(ui, &label, &format!("{verb} {name}{versions} in a terminal"), Some(Icon::Terminal), Kind::Secondary, true)
+                let r = button_for(ui, &label, &format!("{verb} {name}{versions} in a terminal"), Some(icon), Kind::Secondary, true)
                     .on_hover_text(format!("Opens a terminal, because this needs your password:\n{hover}"));
                 if r.clicked() {
                     let opened = if self.demo.is_some() { Ok(()) } else { open_terminal(&cmd) };
@@ -841,8 +924,7 @@ impl Gui {
                 }
             }
             Action::Open(url) => {
-                let r = button_for(ui, "Open download page", &format!("Open the download page for {name}"), Some(Icon::External), Kind::Secondary, true)
-                    .on_hover_text(&hover);
+                let r = button_for(ui, &label, &format!("Open the download page for {name}"), Some(icon), Kind::Secondary, true).on_hover_text(&hover);
                 if r.clicked() && self.demo.is_none() {
                     let _ = Command::new("xdg-open").arg(&url).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
                 }
@@ -890,12 +972,22 @@ impl Gui {
             self.log_open = !self.log_open;
             self.log_focus = None;
         }
+        let was_ready = std::mem::replace(&mut self.log_ready, self.log_open);
         if self.log_open {
             ui.add_space(2.0);
-            // Never take more than about a third of the window, so the list stays usable.
-            let max_h = (ui.ctx().content_rect().height() * 0.3 - 50.0).clamp(70.0, 200.0);
-            let scroll = std::mem::take(&mut self.log_scroll);
-            let focus = self.log_focus.clone();
+            // Never take more than about a third of the window (less in a short one), so the list stays usable.
+            let h = ui.ctx().content_rect().height();
+            let max_h = (h * if h < 520.0 { 0.22 } else { 0.3 } - 50.0).clamp(44.0, 200.0);
+            // A list drawn for the first time can't scroll yet: ask again next frame.
+            let scroll = self.log_scroll;
+            if was_ready {
+                self.log_scroll = false;
+            } else if scroll {
+                ui.ctx().request_repaint();
+            }
+            let focus = self.log_focus;
+            // Output lines start under the heading's text: past the time, the icon and their gaps.
+            let indent = ui.painter().layout_no_wrap("00:00".into(), font(12.0, ""), p.dim).size().x + 6.0 + 14.0 + 6.0;
             egui::Frame::new()
                 .fill(p.log_bg)
                 .stroke(Stroke::new(1.0, p.border))
@@ -925,13 +1017,13 @@ impl Gui {
                                                 ui.add(egui::Label::new(RichText::new(line).font(font(13.5, MEDIUM)).color(c)).wrap());
                                             })
                                             .response;
-                                        if scroll && focus.as_deref().is_some_and(|n| line.starts_with(&format!("{n} "))) {
+                                        if scroll && focus == Some(i) {
                                             r.scroll_to_me(Some(Align::TOP));
                                         }
                                     }
                                     LogKind::Output => {
                                         ui.horizontal(|ui| {
-                                            ui.add_space(62.0);
+                                            ui.add_space(indent);
                                             ui.add(egui::Label::new(RichText::new(line).monospace().color(p.dim)).wrap());
                                         });
                                     }
@@ -969,6 +1061,8 @@ impl eframe::App for Gui {
                 _ => None,
             })
             .collect();
+        self.solo = (background.len() == 1).then(|| background[0].0.clone());
+        self.row_scroll = self.row_scroll_next.take();
 
         egui::Panel::top("header")
             .frame(egui::Frame::new().fill(p.header).inner_margin(Margin { left: 22, right: 22, top: 18, bottom: 12 }))
@@ -983,10 +1077,15 @@ impl eframe::App for Gui {
         self.maybe_screenshot(&ctx);
 
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.bg)).show(ui, |ui| {
+            // The column is placed from the whole panel, exactly like the header's, so the cards'
+            // edges match the header's whether or not a scroll bar shows. The bar sits in the right gutter.
+            let panel = ui.max_rect().shrink2(vec2(22.0, 0.0));
+            let width = panel.width().min(940.0);
+            let left = panel.center().x - width / 2.0;
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                // Same 22 px gutter as the header; the scroll bar sits in it.
-                let full = ui.available_rect_before_wrap().shrink2(vec2(22.0, 0.0));
-                ui.scope_builder(UiBuilder::new().max_rect(full), |ui| centered(ui, |ui| self.body(ui)));
+                let area = ui.available_rect_before_wrap();
+                let column = Rect::from_x_y_ranges(left..=(left + width).min(area.right()), area.y_range());
+                ui.scope_builder(UiBuilder::new().max_rect(column), |ui| self.body(ui));
             });
         });
     }
@@ -998,6 +1097,19 @@ fn centered<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     let width = full.width().min(940.0);
     let rect = Rect::from_min_size(pos2(full.center().x - width / 2.0, full.top()), vec2(width, full.height()));
     ui.scope_builder(UiBuilder::new().max_rect(rect), add).inner
+}
+
+/// The button a row offers when no job is showing: icon and label. `failed` makes it "Retry".
+fn button_view(row: &Row, failed: bool) -> Option<(Icon, String)> {
+    let install = row.status == Status::NotInstalled;
+    let verb = if install { "Install" } else { "Update" };
+    match row.action() {
+        Action::Run(_) if failed => Some((Icon::Refresh, "Retry".into())),
+        Action::Run(_) => Some((if install { Icon::Plus } else { Icon::Download }, verb.into())),
+        Action::Terminal(_) => Some((Icon::Terminal, format!("{verb} in terminal"))),
+        Action::Open(_) => Some((Icon::External, "Open download page".into())),
+        Action::None => None,
+    }
 }
 
 fn plural(n: usize, word: &str) -> String {
@@ -1072,8 +1184,8 @@ fn button_for(ui: &mut Ui, text: &str, name: &str, icon: Option<Icon>, kind: Kin
 }
 
 /// A text link. `external` adds a small "opens elsewhere" arrow.
-fn link_button(ui: &mut Ui, text: &str, color: Color32, external: bool) -> Response {
-    let galley = ui.painter().layout_no_wrap(text.to_string(), font(13.5, MEDIUM), color);
+fn link_button(ui: &mut Ui, text: &str, color: Color32, external: bool, size: f32) -> Response {
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font(size, MEDIUM), color);
     let size = vec2(galley.size().x + if external { 16.0 } else { 0.0 }, galley.size().y.max(28.0));
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, text));
@@ -1186,7 +1298,7 @@ fn kind_color(kind: &str) -> Color32 {
     }
 }
 
-/// "flatpak user" → "Flatpak · user", "appimage, may self-update" → "AppImage · can update itself".
+/// "flatpak user" → "Flatpak · user", "appimage, may self-update" → "AppImage · updates itself when opened".
 fn kind_label(kind: &str) -> String {
     let (base, extra) = match kind.split_once(", ") {
         Some((b, e)) => (b, Some(e)),
@@ -1215,38 +1327,42 @@ fn kind_label(kind: &str) -> String {
     }
     if let Some(e) = extra {
         out.push_str(" · ");
-        out.push_str(if e == "may self-update" { "can update itself" } else { e });
+        out.push_str(if e == "may self-update" { "updates itself when opened" } else { e });
     }
     out
 }
 
 /// Versions next to the action: a tinted "installed → latest" pill for updates, plain text otherwise.
 /// Long build IDs drop the part both versions share; hover shows them in full.
-fn version_ui(ui: &mut Ui, row: &Row, narrow: bool, done: bool) {
+/// `room` is the width it may take; long versions are shortened to fit.
+fn version_ui(ui: &mut Ui, row: &Row, narrow: bool, done: bool, room: f32) {
     let p = pal(ui);
     let installed = row.installed.as_deref().unwrap_or("");
     let latest = row.latest.as_deref().unwrap_or("");
-    let max = if narrow { 12 } else { 18 };
+    // About 7.3 px a character at 13 px; the pill's padding and arrow take the rest.
+    let chars = |extra: f32, n: f32| (((room - extra) / 7.3 / n).floor() as usize).clamp(6, if narrow { 14 } else { 18 });
     let fmt = |size: f32, fam: &str, color: Color32| egui::TextFormat { font_id: font(size, fam), color, valign: Align::Center, ..Default::default() };
     let mut job = LayoutJob::default();
     let full;
     match row.status {
-        // Just updated: the new version, plain, until the re-check confirms it.
-        Status::Update if done => {
-            job.append(&elide(latest, max), 0.0, fmt(13.0, "", p.dim));
-            full = format!("Updated to {latest}");
+        // Just updated or installed: the new version, plain, until the re-check confirms it.
+        Status::Update | Status::NotInstalled if done => {
+            job.append(&elide(latest, chars(11.0, 1.0)), 0.0, fmt(13.0, "", p.dim));
+            full = format!("{} {latest}", if row.status == Status::NotInstalled { "Installed" } else { "Updated to" });
         }
         Status::Update => {
-            if !narrow && !installed.is_empty() {
-                let (a, b) = short_pair(installed, latest, max);
+            // A short pair fits even in a narrow window.
+            let fits = !installed.is_empty() && (!narrow || installed.chars().count() + latest.chars().count() <= 16);
+            if fits {
+                let (a, b) = short_pair(installed, latest, chars(36.0, 2.0));
                 job.append(&a, 0.0, fmt(13.0, "", p.dim));
                 job.append("→", 7.0, fmt(13.0, "", p.dim));
                 job.append(&b, 7.0, fmt(13.0, SEMIBOLD, p.accent_fg));
             } else {
-                // Narrow: "… → new", cutting the end so the start of what changed stays visible.
-                let (_, b) = short_pair(installed, latest, 40);
-                job.append("… →", 0.0, fmt(13.0, "", p.dim));
-                job.append(&elide(&b, max), 6.0, fmt(13.0, SEMIBOLD, p.accent_fg));
+                // "→ new", without the start both share, cut at the end so what changed stays visible.
+                let (_, b) = strip_common(installed, latest);
+                job.append("→", 0.0, fmt(13.0, "", p.dim));
+                job.append(&elide(&b, chars(40.0, 1.0)), 6.0, fmt(13.0, SEMIBOLD, p.accent_fg));
             }
             full = format!("Installed: {}\nLatest: {}", or_unknown(installed), or_unknown(latest));
             let fill = p.accent.gamma_multiply(if ui.visuals().dark_mode { 0.12 } else { 0.14 });
@@ -1261,15 +1377,17 @@ fn version_ui(ui: &mut Ui, row: &Row, narrow: bool, done: bool) {
         }
         Status::NotInstalled | Status::Unknown if !latest.is_empty() => {
             job.append("Latest", 0.0, fmt(12.5, "", p.dim));
-            job.append(&elide(latest, max), 6.0, fmt(13.0, SEMIBOLD, p.text));
+            job.append(&elide(latest, chars(60.0, 1.0)), 6.0, fmt(13.0, SEMIBOLD, p.text));
             full = format!("Latest: {latest}");
         }
         Status::UpToDate | Status::NoSource if !installed.is_empty() => {
-            job.append(&elide(installed, max), 0.0, fmt(13.0, "", p.dim));
+            job.append(&elide(installed, chars(11.0, 1.0)), 0.0, fmt(13.0, "", p.dim));
             full = format!("Installed: {installed}");
         }
         _ => return,
     }
+    // Same right inset as the text inside the update pill, so all versions end on one line.
+    ui.add_space(11.0);
     ui.add(egui::Label::new(job).selectable(false)).on_hover_text(full);
 }
 
@@ -1279,15 +1397,34 @@ fn short_pair(a: &str, b: &str, max: usize) -> (String, String) {
     if a.chars().count() <= max && b.chars().count() <= max {
         return (a.to_string(), b.to_string());
     }
+    let (a, b) = strip_common(a, b);
+    (elide_middle(&a, max), elide_middle(&b, max))
+}
+
+/// Drop the start two versions share, cutting after a separator so no number is split.
+fn strip_common(a: &str, b: &str) -> (String, String) {
     let common = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
-    // Cut after the last separator inside the shared part, so we don't split a number.
     let cut = a.chars().take(common).collect::<Vec<_>>().iter().rposition(|c| matches!(c, '.' | '-' | '+' | '_' | '~')).map(|i| i + 1).unwrap_or(0);
     let trim = |s: &str| -> String {
-        let rest: String = s.chars().skip(cut).collect();
-        let rest = if cut >= 4 { format!("…{rest}") } else { s.to_string() };
-        elide_middle(&rest, max)
+        if cut >= 4 { format!("…{}", s.chars().skip(cut).collect::<String>()) } else { s.to_string() }
     };
     (trim(a), trim(b))
+}
+
+/// The reason an update failed, in plain words. The full output stays in the log.
+fn failure_reason(output: &str) -> &'static str {
+    let o = output.to_lowercase();
+    if o.contains("curl: (22)") || o.contains(" 404") {
+        "the download link is broken"
+    } else if ["curl: (6)", "curl: (7)", "could not resolve", "unreachable", "timed out"].iter().any(|s| o.contains(s)) {
+        "couldn't reach the server"
+    } else if o.contains("permission denied") {
+        "permission denied"
+    } else if o.contains("no space left") {
+        "the disk is full"
+    } else {
+        "something went wrong"
+    }
 }
 
 fn elide_middle(s: &str, max: usize) -> String {
@@ -1316,8 +1453,9 @@ fn elide(s: &str, max: usize) -> String {
 }
 
 /// Icon then text, whichever way the surrounding layout runs.
-fn status_label(ui: &mut Ui, icon: Icon, color: Color32, text: &str) -> Response {
-    ui.horizontal(|ui| {
+/// `name` is what screen readers hear, e.g. "Firefox updated".
+fn status_label(ui: &mut Ui, icon: Icon, color: Color32, text: &str, name: &str) -> Response {
+    let r = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let rtl = ui.layout().prefer_right_to_left();
         let label = |ui: &mut Ui| ui.label(RichText::new(text).font(font(13.5, MEDIUM)).color(color));
@@ -1330,7 +1468,9 @@ fn status_label(ui: &mut Ui, icon: Icon, color: Color32, text: &str) -> Response
             label(ui);
         }
     })
-    .response
+    .response;
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, name));
+    r
 }
 
 /// Grey placeholder rows while the first check runs, shaped like the real ones.
@@ -1393,8 +1533,19 @@ fn error_banner(ui: &mut Ui, msg: &str) -> bool {
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
-                    ui.add(egui::Label::new(RichText::new(msg).font(font(14.0, MEDIUM)).color(p.text)).wrap());
-                    ui.label(RichText::new("Fix it in your tracked apps file, then press Check again.").size(12.5).color(p.dim));
+                    // Plain words first, with the line number when the message has one.
+                    let line = msg.split("line ").nth(1).map(|s| s.chars().take_while(char::is_ascii_digit).collect::<String>()).filter(|n| !n.is_empty());
+                    let title = match line {
+                        Some(n) => format!("Your tracked apps file has a mistake on line {n}"),
+                        None => "Your tracked apps file has a mistake".to_string(),
+                    };
+                    ui.add(egui::Label::new(RichText::new(title).font(font(14.5, SEMIBOLD)).color(p.text)).wrap());
+                    ui.label(RichText::new("Fix it, then press Check again.").size(12.5).color(p.dim));
+                    ui.add_space(2.0);
+                    // The exact message, for finding the mistake.
+                    egui::Frame::new().fill(p.log_bg).stroke(Stroke::new(1.0, p.border)).corner_radius(6.0).inner_margin(Margin::symmetric(8, 5)).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(msg).monospace().color(p.text)).wrap());
+                    });
                     ui.add_space(4.0);
                     edit = button(ui, "Edit tracked apps", Some(Icon::External), Kind::Secondary, true).clicked();
                 });
@@ -1601,10 +1752,11 @@ mod demo {
         jobs.insert("DemoMusic".into(), Job::Running);
         jobs.insert("ARatherLongApplicationNameThatKeepsGoing".into(), Job::Queued);
         jobs.insert("Firefox".into(), Job::Done);
-        jobs.insert("Broken Example".into(), Job::Failed("curl: (22) The requested URL returned error: 404".into()));
         *batch = (2, 4);
         log.push((LogKind::Done, "07:42".into(), "Firefox updated".into()));
         log.push((LogKind::Output, String::new(), "Installed the new version of Firefox.".into()));
+        let log_at = log.len();
+        jobs.insert("Broken Example".into(), Job::Failed { reason: super::failure_reason("curl: (22) The requested URL returned error: 404"), log_at });
         log.push((LogKind::Failed, "07:42".into(), "Broken Example failed to update".into()));
         log.push((LogKind::Output, String::new(), "Downloading broken-example-1.1.0.AppImage".into()));
         log.push((LogKind::Output, String::new(), "curl: (22) The requested URL returned error: 404".into()));
