@@ -210,7 +210,7 @@ fn show_log_keeps_the_failed_row_in_view(cx: &mut TestAppContext) {
     let visible = |cx: &mut TestAppContext| {
         gui.read_with(cx, |g, _| {
             let list = g.scroll.bounds();
-            let row = g.row_bounds.borrow().get("Broken Example").copied().expect("the failed row was drawn");
+            let row = g.row_bounds.borrow().get("row:Broken Example").copied().expect("the failed row was drawn");
             row.top() >= list.top() && row.bottom() <= list.bottom()
         })
     };
@@ -292,4 +292,67 @@ fn edit_under_a_config_error_says_what_happened(cx: &mut TestAppContext) {
     let note = gui.read_with(cx, |g, _| g.manage_note.clone());
     assert_eq!(note, Some((false, "Demo: no editor opened.".to_string())));
     assert_eq!(page(&gui, cx), Page::Updates, "the note shows on the Updates page, under the banner");
+}
+
+#[gpui_kit::test]
+fn open_download_page_keeps_focus_on_its_button(cx: &mut TestAppContext) {
+    let (window, _gui) = open(cx);
+    let id = "act-T3 Code (Beta)";
+    assert!(tab_to(&window, id, cx), "Tab reaches Open download page");
+    press(&window, "enter", cx);
+    let focused = cx.update_window(window.into(), |_, window, _| window.find(id).focused()).unwrap();
+    assert_eq!(focused, Some(true), "the button keeps focus, so Tab carries on from it");
+}
+
+#[gpui_kit::test]
+fn the_log_follows_new_lines_when_scrolled_to_its_end(cx: &mut TestAppContext) {
+    let (window, gui) = open_demo("states", Some(size(px(880.), px(440.))), cx);
+    // "Show log" holds the log at an entry; then the user scrolls to the end by hand.
+    let at = gui.read_with(cx, |g, _| g.log.iter().position(|(k, _, _)| *k == LogKind::Failed).unwrap());
+    with(&window, &gui, cx, |g, _, cx| {
+        g.show_log(Some(at));
+        cx.notify();
+    });
+    let end = gui.read_with(cx, |g, _| {
+        let end = -g.log_scroll.max_offset().y;
+        g.log_scroll.set_offset(point(px(0.), end));
+        end
+    });
+    with(&window, &gui, cx, |g, _, cx| {
+        g.receive(Msg::JobDone { name: "DemoMusic".into(), ok: true, output: "one\ntwo\nthree\nfour".into() }, cx);
+    });
+    frames(&window, cx);
+    let (y, max) = gui.read_with(cx, |g, _| (g.log_scroll.offset().y, g.log_scroll.max_offset().y));
+    assert!(-max < end, "the new lines made the log longer");
+    assert_eq!(y, -max, "the log followed them to the new end");
+}
+
+#[gpui_kit::test]
+fn opening_the_log_puts_the_keys_on_activity(cx: &mut TestAppContext) {
+    let (window, gui) = open_demo("states", Some(size(px(880.), px(440.))), cx);
+    click(&window, "activity", cx);
+    let focused = cx.update_window(window.into(), |_, window, _| window.find("activity").focused()).unwrap();
+    assert_eq!(focused, Some(true), "the Activity toggle has focus");
+    let before = gui.read_with(cx, |g, _| g.log_scroll.offset().y);
+    press(&window, "pageup", cx);
+    assert!(gui.read_with(cx, |g, _| g.log_scroll.offset().y) > before, "Page Up scrolls the log at once");
+}
+
+#[gpui_kit::test]
+fn tab_scrolls_a_focused_row_into_view(cx: &mut TestAppContext) {
+    let (window, gui) = open_demo("1", Some(size(px(880.), px(440.))), cx);
+    with(&window, &gui, cx, |g, window, cx| g.set_page(Page::Manage, window, cx));
+    let last = gui.read_with(cx, |g, _| g.entries().last().unwrap().name.clone());
+    let id: &'static str = Box::leak(format!("check-{last}").into_boxed_str());
+    let key = format!("entry:{last}");
+    let visible = |cx: &mut TestAppContext| {
+        gui.read_with(cx, |g, _| {
+            let list = g.scroll.bounds();
+            let row = g.row_bounds.borrow().get(&key).copied().expect("the row was drawn");
+            row.top() >= list.top() && row.bottom() <= list.bottom()
+        })
+    };
+    assert!(!visible(cx), "the last app starts below the fold");
+    assert!(tab_to(&window, id, cx), "Tab reaches the last app's checkbox");
+    assert!(visible(cx), "its row scrolled into view");
 }

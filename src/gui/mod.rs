@@ -233,10 +233,16 @@ pub struct Gui {
     log_scroll: ScrollHandle,
     /// Focus inside the activity bar (its button), so the keys scroll the log.
     log_handle: FocusHandle,
-    /// Where each failed row was last drawn, so "Show log" can keep it in view.
+    /// The Activity toggle, focused when the log opens so Page Up and Down scroll it at once.
+    activity_focus: FocusHandle,
+    /// Where each row was last drawn (`row:` or `entry:` plus its name), to scroll it into view.
     row_bounds: std::rc::Rc<std::cell::RefCell<HashMap<String, Bounds<Pixels>>>>,
-    /// A failed row to scroll back into view, and frames to wait until the opened log is laid out.
+    /// A row to scroll into view, and frames to wait until the layout it needs is drawn.
     reveal: Option<(String, u8)>,
+    /// A focus handle per row (same keys as `row_bounds`), so a focused control inside is noticed.
+    row_focus: std::cell::RefCell<HashMap<String, FocusHandle>>,
+    /// The row holding keyboard focus at the last frame.
+    focused_row: Option<String>,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -300,8 +306,11 @@ impl Gui {
             scroll: ScrollHandle::new(),
             log_scroll: ScrollHandle::new(),
             log_handle: cx.focus_handle(),
+            activity_focus: cx.focus_handle(),
             row_bounds: Default::default(),
             reveal: None,
+            row_focus: Default::default(),
+            focused_row: None,
             _tasks: vec![receiver],
             _subscriptions: subscriptions,
         };
@@ -486,8 +495,11 @@ impl Gui {
                 let log_at = self.log.len();
                 self.log.push((kind, now(), format!("{name} {word}")));
                 self.log.extend(output.lines().map(|l| (LogKind::Output, String::new(), l.to_string())));
-                // Follow new lines only while the log is open and not held at an entry by "Show log".
-                if self.log_open && self.log_focus.is_none() {
+                // Follow new lines while the log is open: unless "Show log" holds it at an entry,
+                // and always when it is already at its end (scrolled there by hand, say).
+                let at_end = self.log_scroll.offset().y <= -self.log_scroll.max_offset().y + px(1.);
+                if self.log_open && (self.log_focus.is_none() || at_end) {
+                    self.log_focus = None;
                     self.log_scroll.scroll_to_bottom();
                 }
                 let job = if ok { Job::Done } else { Job::Failed { reason: failure_reason(&output), log_at } };
@@ -510,10 +522,30 @@ impl Gui {
     /// "Show log" on a failed row: open the log at its entry, and keep the row in view.
     fn show_row_log(&mut self, name: &str, at: usize) {
         self.show_log(Some(at));
-        self.reveal = Some((name.to_string(), 2));
+        self.reveal = Some((format!("row:{name}"), 2));
     }
 
-    /// Scroll the list so a failed row is fully visible, once the opened log is laid out.
+    /// The focus handle of a row (`row:` or `entry:` plus the app's name).
+    fn row_handle(&self, key: &str, cx: &mut App) -> FocusHandle {
+        self.row_focus.borrow_mut().entry(key.to_string()).or_insert_with(|| cx.focus_handle()).clone()
+    }
+
+    /// When Tab moves focus into a row, scroll that row into view, so Space never acts on
+    /// something off screen. Called while drawing.
+    fn follow_focus(&mut self, window: &Window, cx: &App) {
+        let now = self.row_focus.borrow().iter().find(|(_, h)| h.contains_focused(window, cx)).map(|(k, _)| k.clone());
+        if now != self.focused_row {
+            if let Some(key) = &now
+                && self.reveal.is_none()
+            {
+                // The row's place is known from the frame just drawn.
+                self.reveal = Some((key.clone(), 0));
+            }
+            self.focused_row = now;
+        }
+    }
+
+    /// Scroll the list so a row is fully visible, once the layout it needs is drawn.
     /// Called while drawing; asks for another frame until the row's place is known.
     fn reveal_row(&mut self, window: &mut Window) {
         let Some((name, frames)) = self.reveal.take() else { return };
@@ -580,8 +612,6 @@ impl Gui {
 
     /// Run a row's button: update in the background, open a terminal, or open a page.
     fn act(&mut self, row: &Row, window: &mut Window, cx: &mut Context<Self>) {
-        // Most buttons give way to a job state (Waiting, Opened in terminal); keep the keys working.
-        window.focus(&self.focus, cx);
         let name = row.name.clone();
         match row.action() {
             Action::Run(_) | Action::Admin(_) => {
@@ -590,6 +620,9 @@ impl Gui {
                 }
             }
             Action::Terminal(cmd) => {
+                // The button gives way to "Opened in terminal"; keep the keys working.
+                // (`start_jobs` does the same for updates; "Open download page" stays put.)
+                window.focus(&self.focus, cx);
                 let opened = if self.demo.is_some() { Ok(()) } else { open_terminal(&cmd) };
                 match opened {
                     Ok(()) => {

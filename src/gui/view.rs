@@ -33,6 +33,7 @@ impl Render for Gui {
         if window.focused(cx).is_none() {
             window.focus(&self.focus, cx);
         }
+        self.follow_focus(window, cx);
         self.reveal_row(window);
         let theme = cx.theme();
         let (bg, fg, border) = (theme.background, theme.foreground, theme.border);
@@ -111,6 +112,19 @@ fn note_line(failed: bool, note: String, cx: &App) -> Div {
         .items_start()
         .child(Icon::new(icon).size(px(16.)).flex_shrink_0().mt_0p5().text_color(color))
         .child(LiveRegion::new("manage-note", note).flex_1().min_w_0().text_color(if failed { color } else { theme.muted_foreground }))
+}
+
+/// Grey text on a tinted background (a pill, the log panel, the error banner): the theme's muted
+/// grey in dark mode, a darker one in light mode so it keeps 4.5:1 on the tint.
+fn quiet_color(cx: &App) -> Hsla {
+    let theme = cx.theme();
+    if theme.is_dark() { theme.muted_foreground } else { gpui_kit::rgb(0x525252).into() }
+}
+
+/// The accent for the version an update brings: the theme's blue, darker in light mode (4.5:1 on a pill).
+fn accent_color(cx: &App) -> Hsla {
+    let theme = cx.theme();
+    if theme.is_dark() { theme.blue } else { gpui_kit::rgb(0x1d4ed8).into() }
 }
 
 /// Small grey text.
@@ -236,7 +250,7 @@ impl Gui {
                     .min_w_0()
                     .text_color(theme.muted_foreground)
                     .when_some(failed_text, |d, f| {
-                        d.child(div().flex_shrink_0().font_medium().text_color(bad).child(f)).child(div().flex_shrink_0().px_1p5().child("·"))
+                        d.child(LiveRegion::new("failed-count", f).flex_shrink_0().font_medium().text_color(bad)).child(div().flex_shrink_0().px_1p5().child("·"))
                     })
                     .child(LiveRegion::new("subtitle", subtitle).min_w_0().truncate()),
             );
@@ -529,8 +543,10 @@ impl Gui {
                                 .xsmall()
                                 .label("Show log")
                                 .accessibility_label(format!("Show the log for {}", row.name))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     this.show_row_log(&name, at);
+                                    // Page Up and Down scroll the log straight away.
+                                    window.focus(&this.activity_focus, cx);
                                     cx.notify();
                                 })),
                         ),
@@ -546,15 +562,16 @@ impl Gui {
             };
             div().pl(indent).text_xs().text_color(theme.muted_foreground).child(hint)
         });
-        // A failed row records where it is drawn, so "Show log" can scroll it back into view.
-        let track = failed.is_some().then(|| {
-            let (bounds, name) = (self.row_bounds.clone(), row.name.clone());
-            canvas(move |b, _, _| bounds.borrow_mut().insert(name, b), |_, _, _, _| {}).absolute().size_full()
-        });
+        // Each row records where it is drawn, and notices focus inside it (not a stop of its own),
+        // so "Show log" and Tab can scroll it into view.
+        let key = format!("row:{}", row.name);
+        let (track, focus) = (track_bounds(&self.row_bounds, key.clone()), self.row_handle(&key, cx));
         v_flex()
             .id(SharedString::from(format!("row-{}", row.name)))
             .relative()
-            .children(track)
+            .track_focus(&focus)
+            .tab_stop(false)
+            .child(track)
             .px_4()
             .py(px(if compact { 8. } else { 12. }))
             .gap_1()
@@ -636,17 +653,19 @@ impl Gui {
             .gap_3()
             .child(
                 Button::new("activity")
+                    .track_focus(&self.activity_focus)
                     .ghost()
                     .small()
                     .icon(if open { IconName::ChevronDown } else { IconName::ChevronRight })
                     .label("Activity")
                     .accessibility_label(format!("{} activity{summary}", if open { "Hide" } else { "Show" }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        // An ordinary open shows the latest lines.
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        // An ordinary open shows the latest lines, with the keys on the log.
                         this.log_open = !open;
                         this.log_focus = None;
                         if !open {
                             this.log_scroll.scroll_to_bottom();
+                            window.focus(&this.activity_focus, cx);
                         }
                         cx.notify();
                     })),
@@ -660,6 +679,8 @@ impl Gui {
         // Never take more than about a third of the window (less in a short one), so the list stays usable.
         let h = window.viewport_size().height / px(1.);
         let max_h = (h * if h < 520. { 0.22 } else { 0.3 } - 40.).clamp(74., 220.);
+        // Times and output sit on the panel's tint.
+        let quiet = quiet_color(cx);
         let mut groups: Vec<Div> = vec![];
         for (kind, time, line) in &self.log {
             match kind {
@@ -670,7 +691,7 @@ impl Gui {
                             h_flex()
                                 .gap_2()
                                 .items_start()
-                                .child(div().w(px(40.)).flex_shrink_0().text_xs().text_color(theme.muted_foreground).child(time.clone()))
+                                .child(div().w(px(40.)).flex_shrink_0().text_xs().text_color(quiet).child(time.clone()))
                                 .child(Icon::new(icon).size(px(14.)).flex_shrink_0().mt_0p5().text_color(c))
                                 .child(div().flex_1().min_w_0().font_medium().text_color(c).child(line.clone())),
                         ),
@@ -678,7 +699,7 @@ impl Gui {
                 }
                 LogKind::Output => {
                     // Lined up under the heading text: time (40) + gap (8) + icon (14) + gap (8).
-                    let out = div().pl(px(70.)).font_family(theme.mono_font_family.clone()).text_xs().text_color(theme.muted_foreground).child(line.clone());
+                    let out = div().pl(px(70.)).font_family(theme.mono_font_family.clone()).text_xs().text_color(quiet).child(line.clone());
                     match groups.last_mut() {
                         Some(g) => *g = std::mem::replace(g, v_flex()).child(out),
                         None => groups.push(v_flex().child(out)),
@@ -806,8 +827,14 @@ impl Gui {
         };
         // An ignored name upcheck hasn't seen this session has no kind to show.
         let kind = if e.kind.is_empty() { String::new() } else { kind_label(&e.kind) };
+        let key = format!("entry:{name}");
+        let focus = self.row_handle(&key, cx);
         h_flex()
             .id(SharedString::from(format!("entry-{name}")))
+            .relative()
+            .track_focus(&focus)
+            .tab_stop(false)
+            .child(track_bounds(&self.row_bounds, key))
             .gap_3()
             .px_4()
             .py_2()
@@ -951,6 +978,12 @@ enum ActionLook {
     Button(ButtonKind),
 }
 
+/// An invisible layer that records where its row is drawn, under `key`.
+fn track_bounds(bounds: &std::rc::Rc<std::cell::RefCell<HashMap<String, Bounds<Pixels>>>>, key: String) -> impl IntoElement {
+    let bounds = bounds.clone();
+    canvas(move |b, _, _| bounds.borrow_mut().insert(key, b), |_, _, _, _| {}).absolute().size_full()
+}
+
 /// A bordered group of rows with hairlines between them.
 fn card(items: Vec<AnyElement>, cx: &App) -> Div {
     let border = cx.theme().border;
@@ -978,7 +1011,8 @@ fn version_view(name: &str, v: Versions, full: String, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let mono = theme.mono_font_family.clone();
     // The one accent colour: the version an update brings.
-    let accent = theme.blue;
+    let accent = accent_color(cx);
+    let quiet = quiet_color(cx);
     let tip = full.clone();
     let wrap = |el: Div| {
         div()
@@ -996,8 +1030,8 @@ fn version_view(name: &str, v: Versions, full: String, cx: &App) -> AnyElement {
                     h_flex()
                         .gap_1p5()
                         .font_family(mono)
-                        .child(div().text_color(theme.muted_foreground).child(a))
-                        .child(Icon::new(IconName::ArrowRight).size(px(11.)).text_color(theme.muted_foreground))
+                        .child(div().text_color(quiet).child(a))
+                        .child(Icon::new(IconName::ArrowRight).size(px(11.)).text_color(quiet))
                         .child(div().font_semibold().text_color(accent).child(b)),
                 ),
             ),
@@ -1005,8 +1039,8 @@ fn version_view(name: &str, v: Versions, full: String, cx: &App) -> AnyElement {
         Versions::Single { label, text, accent: strong, pill } => {
             let inner = h_flex()
                 .gap_1p5()
-                .when_some(label, |d, l| d.child(div().text_color(theme.muted_foreground).child(l)))
-                .child(div().font_family(mono).when(strong, |d| d.font_semibold().text_color(accent)).when(!strong, |d| d.text_color(theme.muted_foreground)).child(text));
+                .when_some(label, |d, l| d.child(div().text_color(quiet).child(l)))
+                .child(div().font_family(mono).when(strong, |d| d.font_semibold().text_color(accent)).when(!strong, |d| d.text_color(quiet)).child(text));
             if pill {
                 wrap(div().child(Tag::custom(theme.secondary, theme.foreground, theme.border).rounded_full().child(inner)))
             } else {
@@ -1094,7 +1128,7 @@ fn error_banner(msg: &str, cx: &mut Context<Gui>) -> impl IntoElement + use<> {
                         .min_w_0()
                         .gap_0p5()
                         .child(div().font_semibold().child(error_title(msg)))
-                        .child(div().text_color(theme.muted_foreground).child("Fix it, then press Check again.")),
+                        .child(div().text_color(quiet_color(cx)).child("Fix it, then press Check again.")),
                 ),
         )
         .child(
