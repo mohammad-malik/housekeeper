@@ -29,8 +29,9 @@ records the version tied to that exact file. `mark` does the same for apps
 whose version upcheck can't read. If the file changes later, the record is
 ignored.
 
-Exit status: 0 when every check ran, 2 when some couldn't be checked, 1 on
-usage or config errors.
+Exit status: 0 when every app was fully checked, 2 when some weren't (a check
+failed, or an app has an unknown version or no update source), 1 on usage or
+config errors.
 
 Niche apps live in `~/.config/upcheck/sources.toml` (default: `sources.toml`
 in this repo). Sources: GitHub releases, any JSON manifest, or an RPM repo.

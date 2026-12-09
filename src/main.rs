@@ -198,7 +198,14 @@ fn check(cfg: &Config, opts: &Opts) -> i32 {
     // A closed pipe (`upcheck | head`) is not worth a panic.
     let mut out = std::io::stdout().lock();
     let _ = out.write_all(text.as_bytes()).and_then(|_| out.flush());
-    if rows.iter().any(|r| r.status == Status::Error || r.partial) { 2 } else { 0 }
+    exit_code(&rows)
+}
+
+/// 0 when every app was fully checked; 2 when one couldn't be (a failed or partial check,
+/// an unknown installed version, or no update source), matching the headline.
+fn exit_code(rows: &[Row]) -> i32 {
+    let gap = |r: &Row| r.partial || matches!(r.status, Status::Error | Status::Unknown | Status::NoSource);
+    if rows.iter().any(gap) { 2 } else { 0 }
 }
 
 struct Paint(bool);
@@ -736,6 +743,17 @@ mod tests {
         unique_names(&mut rows);
         let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["Firefox (user)", "Firefox (system)", "Gimp (user)", "Gimp (user) 2", "Zed"]);
+    }
+
+    #[test]
+    fn exit_code_flags_incomplete_checks() {
+        assert_eq!(exit_code(&[row("A", Status::UpToDate), row("B", Status::Update), row("C", Status::NotInstalled)]), 0);
+        for s in [Status::Error, Status::Unknown, Status::NoSource] {
+            assert_eq!(exit_code(&[row("A", Status::UpToDate), row("B", s)]), 2);
+        }
+        let mut partial = row("A", Status::Update);
+        partial.partial = true;
+        assert_eq!(exit_code(&[partial]), 2);
     }
 
     #[test]
