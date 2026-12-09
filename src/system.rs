@@ -381,7 +381,8 @@ const BOX_SCRIPT: &str = "\
 if command -v dnf >/dev/null 2>&1; then echo '@@upcheck dnf'; dnf -q check-update --refresh; s=$?; [ $s -eq 100 ] && s=0; exit $s; \
 elif command -v apt >/dev/null 2>&1; then sudo -n apt-get update -qq >/dev/null 2>&1 || stale=1; echo '@@upcheck apt'; \
 [ -n \"$stale\" ] && echo '@@stale'; apt list --upgradable 2>/dev/null; \
-elif command -v pacman >/dev/null 2>&1; then echo '@@upcheck pacman'; pacman -Qu; s=$?; [ $s -eq 1 ] && s=0; exit $s; \
+elif command -v checkupdates >/dev/null 2>&1; then echo '@@upcheck pacman'; checkupdates; s=$?; [ $s -eq 2 ] && s=0; exit $s; \
+elif command -v pacman >/dev/null 2>&1; then echo '@@upcheck pacman'; echo '@@stale'; pacman -Qu; s=$?; [ $s -eq 1 ] && s=0; exit $s; \
 else echo '@@upcheck none'; fi";
 
 fn distrobox_one(name: &str) -> Row {
@@ -400,6 +401,15 @@ fn distrobox_one(name: &str) -> Row {
         Ok(p) => p,
         Err(e) => return Row::error(label, kind, e),
     };
+    // apt without a refresh, or pacman without `checkupdates`, reads package lists saved at the last refresh.
+    let stale = text.lines().any(|l| l.trim() == "@@stale");
+    if stale && pkgs.is_empty() {
+        return Row::error(
+            label,
+            kind,
+            "couldn't refresh the package lists (a mirror is down, sudo needs a password, or Arch lacks pacman-contrib), so updates may be waiting",
+        );
+    }
     let mut row = Row::new(label, kind);
     if pkgs.is_empty() {
         row.status = Status::UpToDate;
@@ -409,8 +419,7 @@ fn distrobox_one(name: &str) -> Row {
         row.note = Some(list_some(&pkgs));
         row.fix = Some(format!("distrobox upgrade {name}"));
     }
-    // apt reads package lists saved at the last refresh; say so when this one couldn't refresh them.
-    if text.lines().any(|l| l.trim() == "@@stale") {
+    if stale {
         let n = "Couldn't refresh the package lists, so this may miss newer updates.";
         row.note = Some(row.note.take().map_or(n.to_string(), |old| format!("{old}. {n}")));
     }

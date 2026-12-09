@@ -1559,6 +1559,16 @@ fn strip_common(a: &str, b: &str) -> (String, String) {
 /// The reason an update failed, in plain words. The full output stays in the log.
 fn failure_reason(output: &str) -> &'static str {
     let o = output.to_lowercase();
+    // upcheck's own download checks first: they name the problem exactly.
+    if o.contains("different kind of processor") {
+        return "the download is for a different processor";
+    } else if o.contains("the download is damaged") {
+        return "the download was damaged";
+    } else if o.contains("the download is not an appimage") {
+        return "the download isn't an AppImage";
+    } else if o.contains("checking the download") && o.contains("took longer") {
+        return "checking the download took too long";
+    }
     if ["error: 404", "error: 410", "404 not found", "410 gone"].iter().any(|s| o.contains(s)) {
         "the download link is broken"
     } else if o.contains("curl: (22)") || o.contains("403 forbidden") {
@@ -1905,5 +1915,17 @@ mod demo {
         log.push((LogKind::Failed, "07:42".into(), "Broken Example failed to update".into()));
         log.push((LogKind::Output, String::new(), "Downloading broken-example-1.1.0.AppImage".into()));
         log.push((LogKind::Output, String::new(), "curl: (22) The requested URL returned error: 404".into()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn names_download_check_failures() {
+        let r = super::failure_reason;
+        assert_eq!(r("Error: the download is an AppImage for a different kind of processor, not x86_64."), "the download is for a different processor");
+        assert_eq!(r("Error: the download is damaged: its files don't read back whole"), "the download was damaged");
+        assert_eq!(r("Error: checking the download: 7z took longer than 600s"), "checking the download took too long");
+        assert_eq!(r("curl: (6) Could not resolve host"), "couldn't reach the server");
     }
 }
