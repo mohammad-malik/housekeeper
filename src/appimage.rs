@@ -40,8 +40,8 @@ pub fn validate(path: &Path) -> Result<(), String> {
     let damaged = |e: String| if e.contains("took longer") || e.starts_with("could not start") { e } else { format!("the download is damaged: {e}") };
     list(path).map_err(damaged)?;
     let p = path.to_str().ok_or("path is not valid UTF-8")?;
-    // `run_raw` reports a timeout itself.
-    match crate::util::run_raw(600, "7z", &["t", p])? {
+    // `run_raw` reports a timeout or a 7z that won't start itself.
+    match crate::util::run_raw(600, "7z", &["t", p]).map_err(|e| format!("checking the download: {e}"))? {
         out if out.status.success() => Ok(()),
         _ => Err("the download is damaged: its files don't read back whole".into()),
     }

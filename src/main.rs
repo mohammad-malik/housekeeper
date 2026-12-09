@@ -506,7 +506,11 @@ fn verify(path: &Path, sha256: Option<&str>, kind: &str) -> Result<(), String> {
     if kind == "appimage" {
         if let Some(want) = host_machine() {
             if u16::from_le_bytes([head[18], head[19]]) != want || head[5] != 1 {
-                return Err(format!("the download is an AppImage for a different kind of processor, not {}", std::env::consts::ARCH));
+                return Err(format!(
+                    "the download is an AppImage for a different kind of processor, not {arch}. \
+                     Set a longer `asset` ending in sources.toml, such as \"{arch}.AppImage\".",
+                    arch = std::env::consts::ARCH
+                ));
             }
         }
     }

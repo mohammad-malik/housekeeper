@@ -375,8 +375,11 @@ impl App {
         Err("no update source set (add github, json_url or rpm_repo)".into())
     }
 
+    /// `get` can install it: an AppImage or Flatpak release file. Other files (a .tar.gz) are only
+    /// saved, so the window offers the release page for them instead.
     pub fn can_get(&self) -> bool {
-        self.github.is_some() && self.asset.is_some()
+        let installable = |a: &String| [".appimage", ".flatpak"].iter().any(|e| a.to_lowercase().ends_with(e));
+        self.github.is_some() && self.asset.as_ref().is_some_and(installable)
     }
 
     /// The version upcheck would read for this app right now, without asking upstream

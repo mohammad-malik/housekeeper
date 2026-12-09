@@ -100,7 +100,9 @@ pub fn flatpak(claimed: &HashSet<String>, ignore: &HashSet<String>) -> Vec<Row> 
             row.status = Status::Update;
             // Count every branch that updates (the fix updates them all), not just the distinct names.
             row.latest = Some(plural(pending.len(), "update"));
-            row.note = Some(list_some(&runtimes));
+            // Each pending branch, so the list matches the count.
+            let named: Vec<String> = pending.iter().map(|(id, branch)| format!("{id} {branch}")).collect();
+            row.note = Some(list_some(&named));
             // Only these refs, so apps (including ignored ones) aren't updated along the way.
             let refs: Vec<String> = pending.iter().map(|(id, branch)| format!("{id}//{branch}")).collect();
             row.fix = Some(format!("flatpak update {scope} -y {}", refs.join(" ")));
@@ -377,7 +379,8 @@ pub fn distrobox() -> Vec<Row> {
 /// Prints a marker naming the package manager, so start-up chatter before it is ignored.
 const BOX_SCRIPT: &str = "\
 if command -v dnf >/dev/null 2>&1; then echo '@@upcheck dnf'; dnf -q check-update --refresh; s=$?; [ $s -eq 100 ] && s=0; exit $s; \
-elif command -v apt >/dev/null 2>&1; then echo '@@upcheck apt'; apt list --upgradable 2>/dev/null; \
+elif command -v apt >/dev/null 2>&1; then sudo -n apt-get update -qq >/dev/null 2>&1 || stale=1; echo '@@upcheck apt'; \
+[ -n \"$stale\" ] && echo '@@stale'; apt list --upgradable 2>/dev/null; \
 elif command -v pacman >/dev/null 2>&1; then echo '@@upcheck pacman'; pacman -Qu; s=$?; [ $s -eq 1 ] && s=0; exit $s; \
 else echo '@@upcheck none'; fi";
 
@@ -402,9 +405,14 @@ fn distrobox_one(name: &str) -> Row {
         row.status = Status::UpToDate;
     } else {
         row.status = Status::Update;
-        row.latest = Some(plural(pkgs.len(), "package update"));
+        row.latest = Some(plural(pkgs.len(), "update"));
         row.note = Some(list_some(&pkgs));
         row.fix = Some(format!("distrobox upgrade {name}"));
+    }
+    // apt reads package lists saved at the last refresh; say so when this one couldn't refresh them.
+    if text.lines().any(|l| l.trim() == "@@stale") {
+        let n = "Couldn't refresh the package lists, so this may miss newer updates.";
+        row.note = Some(row.note.take().map_or(n.to_string(), |old| format!("{old}. {n}")));
     }
     row
 }
@@ -458,13 +466,22 @@ pub fn appimages(dirs: &[PathBuf], claimed: &HashSet<PathBuf>, ignore: &HashSet<
     }
     std::thread::scope(|s| {
         let handles: Vec<_> = files.iter().map(|f| (f, s.spawn(move || appimage_one(f)))).collect();
-        handles
+        let mut rows: Vec<(&PathBuf, Row)> = handles
             .into_iter()
             .map(|(f, h)| {
-                h.join().unwrap_or_else(|_| Row::error(f.display().to_string(), "appimage", "check crashed"))
+                (f, h.join().unwrap_or_else(|_| Row::error(f.display().to_string(), "appimage", "check crashed")))
             })
-            .filter(|r| !ignore.contains(&r.name.to_lowercase()))
-            .collect()
+            .filter(|(_, r)| !ignore.contains(&r.name.to_lowercase()))
+            .collect();
+        // Two copies of one app (an old download left beside a new one): name each by its file.
+        let names: Vec<String> = rows.iter().map(|(_, r)| r.name.to_lowercase()).collect();
+        for (f, r) in rows.iter_mut() {
+            if names.iter().filter(|n| **n == r.name.to_lowercase()).count() > 1 {
+                let file = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                r.name = format!("{} ({file})", r.name);
+            }
+        }
+        rows.into_iter().map(|(_, r)| r).collect()
     })
 }
 
@@ -519,6 +536,12 @@ fn appimage_one(path: &Path) -> Row {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn container_script_is_valid_shell() {
+        let out = std::process::Command::new("sh").args(["-n", "-c", BOX_SCRIPT]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
 
     fn img(d: &str, v: &str) -> Image {
         Image { digest: d.into(), version: Some(v.into()) }

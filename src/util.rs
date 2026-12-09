@@ -59,6 +59,10 @@ pub fn run_raw(secs: u32, prog: &str, args: &[&str]) -> Result<Output, String> {
         .map_err(|e| format!("could not start {prog}: {e}"))?;
     match timed_out(prog, secs, &out) {
         Some(e) => Err(e),
+        // `timeout` exits 126 or 127 when it can't run the program at all.
+        None if matches!(out.status.code(), Some(126 | 127)) && out.stdout.is_empty() => {
+            Err(format!("could not start {prog}: {}", String::from_utf8_lossy(&out.stderr).trim()))
+        }
         None => Ok(out),
     }
 }
