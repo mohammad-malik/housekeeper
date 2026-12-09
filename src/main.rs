@@ -198,7 +198,7 @@ fn check(cfg: &Config, opts: &Opts) -> i32 {
     // A closed pipe (`upcheck | head`) is not worth a panic.
     let mut out = std::io::stdout().lock();
     let _ = out.write_all(text.as_bytes()).and_then(|_| out.flush());
-    if rows.iter().any(|r| r.status == Status::Error) { 2 } else { 0 }
+    if rows.iter().any(|r| r.status == Status::Error || r.partial) { 2 } else { 0 }
 }
 
 struct Paint(bool);

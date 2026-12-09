@@ -486,7 +486,7 @@ impl Gui {
         let pending = self.rows.iter().filter(|r| r.status == Status::Update).filter(open).count();
         let missing = self.rows.iter().filter(|r| r.status == Status::NotInstalled).filter(open).count();
         // Apps whose update status we couldn't confirm.
-        let unverified = self.rows.iter().filter(|r| matches!(r.status, Status::Error | Status::Unknown | Status::NoSource)).count();
+        let unverified = self.rows.iter().filter(|r| r.partial || matches!(r.status, Status::Error | Status::Unknown | Status::NoSource)).count();
         let first_check = self.checking && self.rows.is_empty() && self.error.is_none();
         let busy = self.busy();
         // Re-checking right after updates ran: confirming they took.
@@ -1577,7 +1577,7 @@ fn failure_reason(output: &str) -> &'static str {
         "the download link is broken"
     } else if o.contains("curl: (22)") || o.contains("403 forbidden") {
         "the server refused the download"
-    } else if ["curl: (6)", "curl: (7)", "curl: (28)", "could not resolve", "unreachable", "timed out"].iter().any(|s| o.contains(s)) {
+    } else if ["curl: (6)", "curl: (7)", "curl: (18)", "curl: (28)", "curl: (56)", "could not resolve", "unreachable", "timed out"].iter().any(|s| o.contains(s)) {
         "couldn't reach the server"
     } else if o.contains("permission denied") {
         "permission denied"
@@ -1862,7 +1862,7 @@ mod demo {
 
     pub fn rows() -> Vec<Row> {
         let mut rows = vec![
-            Row::new("Bazzite system image", "system").versions("45.20261205", "45.20261207", false).fix("ujust update"),
+            Row::new("Bazzite system image", "system").versions("45.20261205", "45.20261207", false).fix("rpm-ostree upgrade"),
             Row::new("DemoMusic", "flatpak file").versions("0.17.3", "0.18.0", false).fix("upcheck get demomusic"),
             Row::new("Firefox", "flatpak user").versions("146.0", "146.0.1", false).fix("flatpak update --user -y org.mozilla.firefox"),
             Row::new("Broken Example", "appimage").versions("1.0.0", "1.1.0", false).fix("upcheck get broken-example"),

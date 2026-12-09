@@ -25,6 +25,10 @@ pub struct Row {
     /// A command or link that applies the update.
     pub fix: Option<String>,
     pub note: Option<String>,
+    /// The check ran but couldn't confirm everything (e.g. a container's package lists were stale):
+    /// its updates are real, but more may be waiting. Counts as a failed check in the summary.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
 }
 
 impl Row {
@@ -37,6 +41,7 @@ impl Row {
             status: Status::Unknown,
             fix: None,
             note: None,
+            partial: false,
         }
     }
 

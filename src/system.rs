@@ -143,7 +143,9 @@ pub fn rpm_ostree() -> Vec<Row> {
     };
     let staged = pending(&deployments);
     let version = |d: &serde_json::Value| d["version"].as_str().map(str::to_string);
-    let fix = if have("ujust") { "ujust update" } else { "rpm-ostree upgrade" };
+    // Only the system image: Bazzite's `ujust update` also updates Flatpaks, Homebrew and containers,
+    // which have their own rows.
+    let fix = "rpm-ostree upgrade";
 
     // Image-based systems (Bazzite, Bluefin...): `rpm-ostree upgrade --check` misses new
     // images, so ask the registry directly and compare digests.
@@ -404,12 +406,7 @@ fn distrobox_one(name: &str) -> Row {
     // apt without a refresh, or pacman without `checkupdates`, reads package lists saved at the last refresh.
     let stale = text.lines().any(|l| l.trim() == "@@stale");
     if stale && pkgs.is_empty() {
-        let why = if text.lines().any(|l| l.trim() == "@@upcheck pacman") {
-            "Arch needs pacman-contrib (for checkupdates) in this container to see new updates"
-        } else {
-            "couldn't refresh the package lists (a mirror is down, or sudo needs a password), so updates may be waiting"
-        };
-        return Row::error(label, kind, why);
+        return Row::error(label, kind, stale_reason(&text));
     }
     let mut row = Row::new(label, kind);
     if pkgs.is_empty() {
@@ -421,10 +418,20 @@ fn distrobox_one(name: &str) -> Row {
         row.fix = Some(format!("distrobox upgrade {name}"));
     }
     if stale {
-        let n = "Couldn't refresh the package lists, so this may miss newer updates.";
-        row.note = Some(row.note.take().map_or(n.to_string(), |old| format!("{old}. {n}")));
+        let n = stale_reason(&text);
+        row.note = Some(row.note.take().map_or(n.to_string(), |old| format!("{old}. Only partly checked: {n}.")));
+        row.partial = true;
     }
     row
+}
+
+/// Why a container's package lists couldn't be refreshed, by package manager.
+fn stale_reason(text: &str) -> &'static str {
+    if text.lines().any(|l| l.trim() == "@@upcheck pacman") {
+        "Arch needs pacman-contrib (for checkupdates) in this container to see new updates"
+    } else {
+        "couldn't refresh the package lists (a mirror is down, or sudo needs a password), so updates may be waiting"
+    }
 }
 
 /// Package names from the script's output, by package manager.
@@ -561,7 +568,7 @@ mod tests {
         let booted = img("sha256:old", "45.20261205");
         let mut row = Row::new("Bazzite system image", "system");
         row.installed = booted.version.clone();
-        image_status(&mut row, remote, Some("45.20261207".into()), &booted, staged, "ujust update");
+        image_status(&mut row, remote, Some("45.20261207".into()), &booted, staged, "rpm-ostree upgrade");
         row
     }
 
@@ -575,13 +582,13 @@ mod tests {
         assert_eq!(row.action(), crate::model::Action::None);
 
         let row = status("sha256:newer", Some(&staged));
-        assert_eq!(row.fix.as_deref(), Some("ujust update"));
+        assert_eq!(row.fix.as_deref(), Some("rpm-ostree upgrade"));
 
         let row = status("sha256:old", None);
         assert_eq!(row.status, Status::UpToDate);
 
         let row = status("sha256:new", None);
-        assert_eq!(row.fix.as_deref(), Some("ujust update"));
+        assert_eq!(row.fix.as_deref(), Some("rpm-ostree upgrade"));
     }
 
     #[test]
@@ -606,7 +613,7 @@ mod tests {
     fn package_only_staging_is_not_called_out_of_date() {
         let same = img("sha256:old", "45.20261205");
         let row = status("sha256:new", Some(&same));
-        assert_eq!(row.fix.as_deref(), Some("ujust update"));
+        assert_eq!(row.fix.as_deref(), Some("rpm-ostree upgrade"));
         assert_eq!(row.note, None);
     }
 
