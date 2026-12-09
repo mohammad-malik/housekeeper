@@ -11,12 +11,27 @@ One command that checks every app on this machine for updates.
     upcheck mark <name> <v>  # record a version upcheck can't read
     upcheck config           # path of sources.toml
 
-Checked automatically: Flatpak (user + system), the rpm-ostree system image,
-Homebrew, and AppImages in `~/Applications` (electron-updater info, version
-from the .desktop file, app.asar or file name).
+Checked automatically: Flatpak apps and runtimes (user + system), the
+rpm-ostree system image (including an update already staged for the next
+restart), Homebrew, and AppImages in `~/Applications` (electron-updater info,
+version from the .desktop file, app.asar or file name).
+
+GitHub versions come from the public `releases/latest` page, so checks don't
+use up GitHub's 60-calls-an-hour API limit. `get` uses the API (for file
+checksums) and falls back to the release page when the limit is hit.
+
+`get` checks the download (SHA-256 when GitHub lists one; AppImages must be
+ELF programs), swaps the file in atomically, keeps the old one as `.old`, and
+records the version tied to that exact file. `mark` does the same for apps
+whose version upcheck can't read. If the file changes later, the record is
+ignored.
+
+Exit status: 0 when every check ran, 2 when some couldn't be checked, 1 on
+usage or config errors.
 
 Niche apps live in `~/.config/upcheck/sources.toml` (default: `sources.toml`
 in this repo). Sources: GitHub releases, any JSON manifest, or an RPM repo.
 
 Build: `cargo build --release && install -m755 target/release/upcheck ~/.local/bin/`
-Needs `curl`, `7z`, `gzip`/`zstd` at run time.
+Needs `curl`, `7z`, `timeout` and `sha256sum` (coreutils), and
+`gzip`/`zstd`/`xz` for RPM repos, at run time.
