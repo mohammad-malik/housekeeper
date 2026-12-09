@@ -101,7 +101,7 @@ pub fn collect(cfg: &Config, distrobox: bool) -> Vec<Row> {
         Err(e) => (config::State::new(), Some(Row::error("upcheck saved versions", "upcheck", e))),
     };
 
-    let mut rows: Vec<Row> = std::thread::scope(|s| {
+    let (mut rows, restart_pending): (Vec<Row>, bool) = std::thread::scope(|s| {
         let mut jobs = vec![
             ("Flatpak", s.spawn(|| system::flatpak(&claimed_flatpaks, &ignore))),
             ("System image", s.spawn(system::rpm_ostree)),
@@ -111,15 +111,25 @@ pub fn collect(cfg: &Config, distrobox: bool) -> Vec<Row> {
         if distrobox {
             jobs.push(("Distrobox", s.spawn(system::distrobox)));
         }
+        let pending = s.spawn(system::restart_pending);
         for app in &cfg.app {
             let state = &state;
             jobs.push((app.name.as_str(), s.spawn(move || vec![app.check(state)])));
         }
         // A crashed check shows up as an error instead of silently vanishing.
-        jobs.into_iter()
+        let rows = jobs
+            .into_iter()
             .flat_map(|(name, j)| j.join().unwrap_or_else(|_| vec![Row::error(name, "upcheck", "this check crashed")]))
-            .collect()
+            .collect();
+        (rows, pending.join().unwrap_or(false))
     });
+    // Layered RPMs installed into a deployment that's waiting for a restart don't show in `rpm -q` yet.
+    if restart_pending {
+        for r in rows.iter_mut().filter(|r| r.kind == "rpm" && r.status == Status::Update) {
+            let n = "A system update is waiting for a restart. If you already ran the fix, restart first.";
+            r.note = Some(r.note.take().map_or(n.to_string(), |old| format!("{old} {n}")));
+        }
+    }
     rows.extend(state_error);
     rows.retain(|r| !ignore.contains(&r.name.to_lowercase()));
     rows.sort_by(|a, b| a.status.cmp(&b.status).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));

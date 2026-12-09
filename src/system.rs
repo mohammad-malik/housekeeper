@@ -185,6 +185,17 @@ pub fn rpm_ostree() -> Vec<Row> {
     vec![row]
 }
 
+/// Is a new system deployment waiting for a restart? Layered RPMs installed into it
+/// only show up in `rpm -q` after that restart.
+pub fn restart_pending() -> bool {
+    Path::new("/run/ostree-booted").exists()
+        && run(30, "rpm-ostree", &["status", "--json"])
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v["deployments"].as_array().map(|d| d.iter().any(|x| x["staged"] == true)))
+            .unwrap_or(false)
+}
+
 struct Image {
     digest: String,
     version: Option<String>,
