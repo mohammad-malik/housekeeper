@@ -96,7 +96,7 @@ impl Row {
 
     /// What a button for this row should do, worked out from its fix text.
     pub fn action(&self) -> Action {
-        let Some(fix) = self.fix.as_deref().map(str::trim) else { return Action::None };
+        let Some(fix) = self.fix.as_deref().map(str::trim).filter(|f| !f.is_empty()) else { return Action::None };
         let url = fix.split_whitespace().find(|w| w.starts_with("https://")).map(|u| u.trim_end_matches(['.', ',']));
         let prose = fix.starts_with(|c: char| c.is_ascii_uppercase());
         if fix.starts_with("https://") || prose {

@@ -147,6 +147,15 @@ pub fn collect(cfg: &Config, distrobox: bool) -> Vec<Row> {
     }
     rows.extend(state_error);
     rows.retain(|r| !ignore.contains(&r.name.to_lowercase()));
+    // The same app installed twice (per user and system-wide) gets two rows: tell them apart by kind,
+    // so the window tracks each one's update separately.
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for r in &rows {
+        *seen.entry(r.name.to_lowercase()).or_default() += 1;
+    }
+    for r in rows.iter_mut().filter(|r| seen[&r.name.to_lowercase()] > 1) {
+        r.name = format!("{} ({})", r.name, r.kind);
+    }
     rows.sort_by(|a, b| a.status.cmp(&b.status).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     rows
 }
@@ -410,9 +419,11 @@ fn get_into(
     println!("Downloading {} {version} ({})", app.name, asset.name);
     util::download_to(&asset.url, &tmp)?;
     verify(&tmp, asset.sha256.as_deref(), kind)?;
-    match &asset.sha256 {
-        Some(_) => println!("Checksum matches the one GitHub lists."),
-        None => println!("GitHub lists no checksum for this file, so only its contents were checked."),
+    match (&asset.sha256, kind) {
+        (Some(_), _) => println!("Checksum matches the one GitHub lists."),
+        (None, "appimage") => println!("GitHub lists no checksum for this file, so only its contents were checked."),
+        (None, "flatpak") => println!("GitHub lists no checksum for this file; Flatpak checks the bundle as it installs."),
+        (None, _) => println!("GitHub lists no checksum for this file, so upcheck could not verify it."),
     }
 
     match (kind, target) {
@@ -454,17 +465,22 @@ fn get_into(
     Ok(())
 }
 
-/// Check a download: its SHA-256 when GitHub lists one, and that an AppImage is an ELF program.
+/// Check a download: its SHA-256 when GitHub lists one; for an AppImage, its header
+/// (a runnable ELF program marked as an AppImage) and that every file inside reads back whole.
 fn verify(path: &Path, sha256: Option<&str>, kind: &str) -> Result<(), String> {
-    let mut head = [0u8; 11];
+    let mut head = [0u8; 18];
     let n = std::fs::File::open(path)
         .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
         .map_err(|e| format!("{}: {e}", path.display()))?;
     if n == 0 {
         return Err("the download is empty".into());
     }
-    // An AppImage is an ELF program with "AI" and its type (1 or 2) at byte 8.
-    if kind == "appimage" && (n < head.len() || head[..4] != *b"\x7fELF" || head[8..10] != *b"AI" || !matches!(head[10], 1 | 2)) {
+    // An AppImage is an ELF program with "AI" and its type (1 or 2) at byte 8,
+    // and an executable or shared-object ELF type (2 or 3, little-endian) at byte 16.
+    let elf_type = u16::from_le_bytes([head[16], head[17]]);
+    if kind == "appimage"
+        && (n < head.len() || head[..4] != *b"\x7fELF" || head[8..10] != *b"AI" || !matches!(head[10], 1 | 2) || !matches!(elf_type, 2 | 3))
+    {
         return Err("the download is not an AppImage".into());
     }
     if let Some(want) = sha256 {
@@ -617,7 +633,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("upcheck-replace-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (new, target) = (dir.join("download"), dir.join("App-1.0.AppImage"));
-        let image = |tail: &[u8]| [b"\x7fELF\x02\x01\x01\x00AI\x02".as_slice(), tail].concat();
+        let image = |tail: &[u8]| [b"\x7fELF\x02\x01\x01\x00AI\x02\0\0\0\0\0\x02\x00".as_slice(), tail].concat();
         // First install: nothing to back up; undo removes it.
         std::fs::write(&new, image(b"one")).unwrap();
         let swap = replace_file(&new, &target).unwrap();
@@ -639,8 +655,15 @@ mod tests {
         assert_eq!(std::fs::read(&backup).unwrap(), image(b"one"));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "no leftover temp files");
         // Downloads: an AppImage needs its header and a whole image; a checksum must match.
-        let err = verify(&new, None, "appimage").unwrap_err();
-        assert!(err.contains("damaged") || err.contains("7z"), "header alone isn't enough: {err}");
+        if util::have("7z") {
+            std::fs::write(&new, image(b"no image after the header")).unwrap();
+            let err = verify(&new, None, "appimage").unwrap_err();
+            assert!(err.contains("damaged"), "a header alone isn't enough: {err}");
+        }
+        let mut no_type = image(b"x");
+        no_type[16] = 0;
+        std::fs::write(&new, no_type).unwrap();
+        assert_eq!(verify(&new, None, "appimage").unwrap_err(), "the download is not an AppImage");
         std::fs::write(&new, b"\x7fELF\x02\x01\x01\x00\x00\x00\x00 plain program").unwrap();
         assert!(verify(&new, None, "appimage").is_err());
         std::fs::write(&new, b"<html>").unwrap();

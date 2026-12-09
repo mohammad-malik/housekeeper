@@ -33,14 +33,23 @@ fn read(path: &Path, inner: &str) -> Result<Vec<u8>, String> {
 /// Read every file in the image to prove it is whole. Run on a download before it is installed:
 /// a cut-off or corrupted file can still start like an AppImage.
 pub fn validate(path: &Path) -> Result<(), String> {
-    list(path)?;
+    if !have("7z") {
+        return Err("7z isn't installed, so upcheck can't check the download".into());
+    }
+    list(path).map_err(|e| format!("the download is damaged: {e}"))?;
     let p = path.to_str().ok_or("path is not valid UTF-8")?;
-    run_bytes(600, "7z", &["t", p]).map(|_| ()).map_err(|_| "the download is damaged: its files don't read back whole".to_string())
+    match crate::util::run_raw(600, "7z", &["t", p])? {
+        out if out.status.success() => Ok(()),
+        // `timeout` exits 124 when it stops the test.
+        out if out.status.code() == Some(124) => Err("checking the download took over 10 minutes, so it was stopped".into()),
+        _ => Err("the download is damaged: its files don't read back whole".into()),
+    }
 }
 
 /// Does a file inside the AppImage contain `version` as a whole version string
-/// (so "0.31.0" doesn't match "10.31.0" or "0.31.01")? `Err` if the file can't be read.
-pub fn contains(path: &Path, inner: &str, version: &str) -> Result<bool, String> {
+/// (so "0.31.0" doesn't match "10.31.0" or "0.31.01")? With `exact`, `version` is a build ID
+/// that must stand alone ("…-abc" doesn't match "…-abcd"). `Err` if the file can't be read.
+pub fn contains(path: &Path, inner: &str, version: &str, exact: bool) -> Result<bool, String> {
     let listing = list(path)?;
     let files = entries(&listing);
     let inner = inner.trim_start_matches('/');
@@ -49,7 +58,34 @@ pub fn contains(path: &Path, inner: &str, version: &str) -> Result<bool, String>
     }
     // Follow symlinks (usr/bin/app -> ../lib/app/app) to the real file.
     let data = read_following(path, &files, inner).ok_or_else(|| format!("couldn't read {inner} in {}", path.display()))?;
-    Ok(contains_version(&data, version.as_bytes()))
+    let needle = version.as_bytes();
+    Ok(if exact { contains_build(&data, needle) } else { contains_version(&data, needle) })
+}
+
+/// A build ID as a whole token: no letter, digit or joined-on part right before or after it
+/// (a leading "v" is allowed).
+fn contains_build(data: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > data.len() {
+        return false;
+    }
+    let word = |b: Option<&u8>| b.is_some_and(u8::is_ascii_alphanumeric);
+    let joint = |b: Option<&u8>| b.is_some_and(|c| b"-_.+~".contains(c));
+    (0..=data.len() - needle.len()).any(|i| {
+        if &data[i..i + needle.len()] != needle {
+            return false;
+        }
+        let at = |j: Option<usize>| j.and_then(|j| data.get(j));
+        let mut start = i;
+        if matches!(at(i.checked_sub(1)), Some(b'v' | b'V')) && !word(at(i.checked_sub(2))) {
+            start = i - 1;
+        }
+        let before = at(start.checked_sub(1));
+        let before_ok = !word(before) && !(joint(before) && word(at(start.checked_sub(2))));
+        let end = i + needle.len();
+        let after = data.get(end);
+        let after_ok = !word(after) && !(joint(after) && word(data.get(end + 1)));
+        before_ok && after_ok
+    })
 }
 
 fn contains_version(data: &[u8], needle: &[u8]) -> bool {
@@ -292,6 +328,16 @@ mod tests {
         assert!(contains_version(b"v2.0-1 ", b"2.0"));
         assert!(contains_version(b"0.131.0+g4f9ec1e\0", b"0.131.0+g4f9ec1e"));
         assert!(!contains_version(b"x", b""));
+    }
+
+    #[test]
+    fn matches_whole_build_ids_only() {
+        assert!(contains_build(b"build v2026.12.09-abc\0", b"2026.12.09-abc"));
+        assert!(contains_build(b"2026.12.09-abc", b"2026.12.09-abc"));
+        assert!(!contains_build(b"2026.12.09-abcd", b"2026.12.09-abc"));
+        assert!(!contains_build(b"2026.12.09-abc-2", b"2026.12.09-abc"));
+        assert!(!contains_build(b"x2026.12.09-abc", b"2026.12.09-abc"));
+        assert!(!contains_build(b"1-2026.12.09-abc", b"2026.12.09-abc"));
     }
 
     #[test]

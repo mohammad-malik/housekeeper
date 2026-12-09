@@ -568,7 +568,8 @@ impl Gui {
         sub.append(&subtitle, 0.0, plain);
         let n = background.len();
         // One app to run: its row's own button is the primary one, so the header needs none.
-        let header_primary = n > 1 && !busy;
+        // A broken config makes every `upcheck get` fail, so offer no update buttons over its stale rows.
+        let header_primary = n > 1 && !busy && self.error.is_none();
 
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(46.0, 46.0), Sense::hover());
@@ -784,7 +785,9 @@ impl Gui {
         let p = pal(ui);
         // A second line of text (note, failure, terminal hint) already adds weight at the bottom.
         let job = self.jobs.get(&row.name);
-        let extra = (show_note && row.note.is_some()) || matches!(job, Some(Job::Failed { .. } | Job::Launched));
+        // Fix text with no button (e.g. "Restart to finish") is an instruction: show it as the note.
+        let note = row.note.clone().or_else(|| row.fix.clone().filter(|_| matches!(row.action(), Action::None)));
+        let extra = (show_note && note.is_some()) || matches!(job, Some(Job::Failed { .. } | Job::Launched));
         let mut margin = if compact { Margin::symmetric(12, 7) } else { Margin::symmetric(14, 12) };
         if extra && !compact {
             margin.bottom = 7;
@@ -841,7 +844,7 @@ impl Gui {
                 });
             });
             let indent = badge + 12.0;
-            if let Some(note) = row.note.as_deref().filter(|_| show_note) {
+            if let Some(note) = note.as_deref().filter(|_| show_note) {
                 // A check that couldn't run is usually temporary (a rate limit, a timeout): calm grey, not red.
                 ui.horizontal(|ui| {
                     ui.add_space(indent);
@@ -1140,7 +1143,9 @@ impl eframe::App for Gui {
             .iter()
             .filter(|r| matches!(r.status, Status::Update | Status::NotInstalled) && !self.jobs.contains_key(&r.name) && !matches!(r.action(), Action::None))
             .collect();
-        self.solo = if background.len() == 1 {
+        self.solo = if self.error.is_some() {
+            None
+        } else if background.len() == 1 {
             Some(background[0].0.clone())
         } else if background.is_empty() && actionable.len() == 1 {
             Some(actionable[0].name.clone())
@@ -1448,6 +1453,8 @@ fn version_ui(ui: &mut Ui, row: &Row, narrow: bool, done: bool, room: f32) {
     // About 7.3 px a character at 13 px; the pill's padding and arrow take the rest.
     let chars = |extra: f32, n: f32| (((room - extra) / 7.3 / n).floor() as usize).clamp(6, if narrow { 14 } else { 18 });
     let fmt = |size: f32, fam: &str, color: Color32| egui::TextFormat { font_id: font(size, fam), color, valign: Align::Center, ..Default::default() };
+    // Flatpak runtimes and containers report a count ("3 updates"), not a version.
+    let count = installed.is_empty() && (latest.ends_with(" update") || latest.ends_with(" updates"));
     let mut job = LayoutJob::default();
     let full;
     match row.status {
@@ -1459,7 +1466,10 @@ fn version_ui(ui: &mut Ui, row: &Row, narrow: bool, done: bool, room: f32) {
         Status::Update => {
             // A short pair fits even in a narrow window.
             let fits = !installed.is_empty() && (!narrow || installed.chars().count() + latest.chars().count() <= 16);
-            if fits {
+            if count {
+                // A count ("3 updates"), not a version: no "New", nothing to compare.
+                job.append(&elide(latest, chars(24.0, 1.0)), 0.0, fmt(13.0, SEMIBOLD, p.accent_fg));
+            } else if fits {
                 let (a, b) = short_pair(installed, latest, chars(36.0, 2.0));
                 job.append(&a, 0.0, fmt(13.0, "", p.dim));
                 job.append("→", 7.0, fmt(13.0, "", p.dim));
@@ -1475,7 +1485,11 @@ fn version_ui(ui: &mut Ui, row: &Row, narrow: bool, done: bool, room: f32) {
                     job.append(&elide(&b, chars(24.0, 1.0)), 0.0, fmt(13.0, SEMIBOLD, p.accent_fg));
                 }
             }
-            full = format!("Installed: {}\nLatest: {}", or_unknown(installed), or_unknown(latest));
+            full = if count {
+                latest.to_string()
+            } else {
+                format!("Installed: {}\nLatest: {}", or_unknown(installed), or_unknown(latest))
+            };
             let fill = p.accent.gamma_multiply(if ui.visuals().dark_mode { 0.12 } else { 0.14 });
             egui::Frame::new()
                 .fill(fill)
@@ -1759,7 +1773,7 @@ fn with_self(cmd: &str) -> String {
 }
 
 fn run_shell(cmd: &str) -> (bool, String) {
-    match Command::new("sh").arg("-c").arg(format!("{cmd} 2>&1")).stdin(Stdio::null()).output() {
+    match Command::new("sh").arg("-c").arg(format!("{{ {cmd}\n}} 2>&1")).stdin(Stdio::null()).output() {
         Ok(out) => {
             let text = String::from_utf8_lossy(&out.stdout);
             // Drop curl's progress-bar lines.
@@ -1774,7 +1788,8 @@ fn run_shell(cmd: &str) -> (bool, String) {
 }
 
 fn open_terminal(cmd: &str) -> Result<(), String> {
-    let script = format!("{cmd}; echo; printf 'Finished. Press Enter to close...'; read -r _");
+    // A newline, not ";": a `# comment` at the end of the command must not swallow the pause.
+    let script = format!("{cmd}\necho; printf 'Finished. Press Enter to close...'; read -r _");
     let candidates: [(&str, &[&str]); 5] = [
         ("konsole", &["-e", "sh", "-c"]),
         ("ptyxis", &["--", "sh", "-c"]),

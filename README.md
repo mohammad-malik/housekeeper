@@ -22,7 +22,8 @@ checksums) and falls back to the release page when the API refuses.
 
 `get` only downloads when the check would not call the app up to date, so it
 also repairs a damaged AppImage. It checks the download (SHA-256 when GitHub
-lists one; AppImages must have the AppImage header), swaps the file in
+lists one; an AppImage must have a runnable AppImage header, and every file
+inside it must read back whole), swaps the file in
 atomically, keeps the old one as `.old` (restored if anything fails), and
 records the version tied to that exact file. `mark` does the same for apps
 whose version upcheck can't read. If the file changes later, the record is

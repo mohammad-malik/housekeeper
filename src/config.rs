@@ -435,7 +435,7 @@ impl App {
         let mut found = found;
         if let Some(f) = &mut found {
             if let (Some(file), Some(inner)) = (&f.search, &self.version_in) {
-                match appimage::contains(file, inner, &self.normalize(&latest)) {
+                match appimage::contains(file, inner, &self.normalize(&latest), self.exact) {
                     Ok(true) => f.version = Some(latest.clone()),
                     // Not the latest. A version from the file name or an old record is still worth
                     // comparing (it may be newer than upstream); one equal to the latest is contradicted.
@@ -584,6 +584,11 @@ mod tests {
         assert!(!app("beta-2.0", true).same_version("vbeta-2.0", "beta-2.0"));
         assert_eq!(app("beta-2.0", true).normalize("beta-2.0"), "beta-2.0");
         assert_eq!(app("1", false).normalize("t3code-v0.1.15"), "0.1.15");
+        // A missing app keeps the full build ID as its latest version (and it's what `version_in` searches for).
+        let missing = |exact| App { name: "A".into(), github: Some("o/r".into()), exact, ..Default::default() };
+        let latest = |app: App| app.check_with(&state, || Ok(("build-2026.12.09".into(), None))).latest;
+        assert_eq!(latest(missing(true)).as_deref(), Some("build-2026.12.09"));
+        assert_eq!(latest(missing(false)).as_deref(), Some("2026.12.09"));
     }
 
     #[test]
