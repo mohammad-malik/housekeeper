@@ -29,10 +29,7 @@ fn lucide(name: Lucide) -> Icon {
 impl Render for Gui {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A focused control that went away (a closed form, a finished button) leaves nothing
-        // focused, and the shortcuts with it: hand focus back to the window.
-        if window.focused(cx).is_none() {
-            window.focus(&self.focus, cx);
-        }
+        // focused, and the shortcuts with it: follow_focus hands focus back to the window.
         self.follow_focus(window, cx);
         self.reveal_row(window);
         let theme = cx.theme();
@@ -500,6 +497,7 @@ impl Gui {
     #[allow(clippy::too_many_arguments)]
     fn row(&self, row: &Row, compact: bool, show_note: bool, slot: f32, narrow: bool, solo: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
+        let quiet = quiet_color(cx);
         let job = self.jobs.get(&row.name).cloned();
         let note = row_note(row).filter(|_| show_note);
         let done = job == Some(Job::Done);
@@ -509,7 +507,7 @@ impl Gui {
         let name_line = |d: Div| {
             // A narrow row has little room: let a long name take a second line before cutting it.
             let name = div().font_medium().map(|n| if narrow && !compact { n.line_height(px(18.)).line_clamp(2) } else { n.truncate() }).child(row.name.clone());
-            let kind = div().text_xs().text_color(theme.muted_foreground).truncate().child(kind_label(&row.kind));
+            let kind = div().text_xs().text_color(quiet).truncate().child(kind_label(&row.kind));
             if compact {
                 d.child(h_flex().gap_2().min_w_0().child(name.flex_shrink(1.)).child(kind.flex_shrink_0().max_w(px(220.))))
             } else {
@@ -560,7 +558,7 @@ impl Gui {
             } else {
                 "Finish in the terminal, then press Check again."
             };
-            div().pl(indent).text_xs().text_color(theme.muted_foreground).child(hint)
+            div().pl(indent).text_xs().text_color(quiet).child(hint)
         });
         // Each row records where it is drawn, and notices focus inside it (not a stop of its own),
         // so "Show log" and Tab can scroll it into view.
@@ -577,7 +575,7 @@ impl Gui {
             .gap_1()
             .hover(|s| s.bg(theme.secondary.opacity(0.35)))
             .child(main)
-            .when_some(note, |d, n| d.child(div().pl(indent).text_xs().text_color(theme.muted_foreground).child(n)))
+            .when_some(note, |d, n| d.child(div().pl(indent).text_xs().text_color(quiet).child(n)))
             .children(failed)
             .children(launched)
     }
@@ -592,10 +590,10 @@ impl Gui {
         };
         let small = |i: IconName| Icon::new(i).size(px(15.)).into_any_element();
         let kind = match look {
-            ActionLook::Waiting => return Some(state(lucide(Lucide::Clock).size(px(15.)).into_any_element(), theme.muted_foreground, label)),
+            ActionLook::Waiting => return Some(state(lucide(Lucide::Clock).size(px(15.)).into_any_element(), quiet_color(cx), label)),
             ActionLook::Running => return Some(state(Spinner::new().small().color(theme.primary).into_any_element(), theme.foreground, label)),
             ActionLook::Done => return Some(state(small(IconName::CircleCheck), ok_color(cx), label)),
-            ActionLook::Launched => return Some(state(small(IconName::SquareTerminal), theme.muted_foreground, label)),
+            ActionLook::Launched => return Some(state(small(IconName::SquareTerminal), quiet_color(cx), label)),
             ActionLook::Button(k) => k,
         };
         let busy = self.busy();
@@ -814,6 +812,7 @@ impl Gui {
     /// One app in "Manage apps": checkbox, icon, name and where it comes from.
     fn entry(&self, e: &Entry, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
+        let quiet = quiet_color(cx);
         let (name, alt, checked) = (e.name.clone(), e.alt.clone(), e.checked);
         let state = if checked { "checked for updates" } else { "not checked" };
         let toggle = {
@@ -855,8 +854,8 @@ impl Gui {
                     .gap_2()
                     .cursor_pointer()
                     .on_click(toggle)
-                    .child(div().font_medium().truncate().text_color(if e.checked { theme.foreground } else { theme.muted_foreground }).child(e.name.clone()))
-                    .child(div().flex_shrink_0().text_xs().text_color(theme.muted_foreground).child(kind)),
+                    .child(div().font_medium().truncate().text_color(if e.checked { theme.foreground } else { quiet }).child(e.name.clone()))
+                    .child(div().flex_shrink_0().text_xs().text_color(quiet).child(kind)),
             )
             .when_some(tag, |d, t| d.child(Tag::secondary().small().rounded_full().child(t)))
     }
@@ -871,7 +870,8 @@ impl Gui {
         };
         let source = if f.source == Source::Github { 0 } else { 1 };
         let where_field = match f.place {
-            Place::AppImage => Field::new().label("File").child(
+            Place::AppImage => Field::new().label("File").child(self.form_part(
+                "file",
                 h_flex()
                     .gap_2()
                     .child(div().flex_1().child(Input::new(&f.path).aria_label("File")))
@@ -885,15 +885,17 @@ impl Gui {
                                 .on_click(cx.listener(|this, _, _, _| this.pick_appimage())),
                         )
                     }),
-            ),
-            Place::Flatpak => Field::new().label("Flatpak ID").child(Input::new(&f.flatpak).aria_label("Flatpak ID")),
-            Place::Rpm => Field::new().label("Package").child(Input::new(&f.rpm).aria_label("Package")),
+                cx,
+            )),
+            Place::Flatpak => Field::new().label("Flatpak ID").child(self.form_part("flatpak", Input::new(&f.flatpak).aria_label("Flatpak ID"), cx)),
+            Place::Rpm => Field::new().label("Package").child(self.form_part("rpm", Input::new(&f.rpm).aria_label("Package"), cx)),
         };
         let mut layout = FormLayout::new()
             .label_layout(Axis::Horizontal)
-            .child(Field::new().label("Name").child(Input::new(&f.name).aria_label("Name")))
+            .child(Field::new().label("Name").child(self.form_part("name", Input::new(&f.name).aria_label("Name"), cx)))
             .child(
-                Field::new().label("Installed as").child(
+                Field::new().label("Installed as").child(self.form_part(
+                    "place",
                     RadioGroup::horizontal("place")
                         .children(["AppImage file", "Flatpak", "RPM package"])
                         .selected_index(Some(place))
@@ -903,11 +905,13 @@ impl Gui {
                             }
                             cx.notify();
                         })),
-                ),
+                    cx,
+                )),
             )
             .child(where_field)
             .child(
-                Field::new().label("Updates from").child(
+                Field::new().label("Updates from").child(self.form_part(
+                    "source",
                     RadioGroup::horizontal("source")
                         .children(["GitHub releases", "A JSON file"])
                         .selected_index(Some(source))
@@ -917,15 +921,16 @@ impl Gui {
                             }
                             cx.notify();
                         })),
-                ),
+                    cx,
+                )),
             );
         layout = match f.source {
             Source::Github => layout
-                .child(Field::new().label("Repository").child(Input::new(&f.repo).aria_label("Repository")))
-                .child(Field::new().label("File ending").child(Input::new(&f.asset).aria_label("File ending"))),
+                .child(Field::new().label("Repository").child(self.form_part("repo", Input::new(&f.repo).aria_label("Repository"), cx)))
+                .child(Field::new().label("File ending").child(self.form_part("asset", Input::new(&f.asset).aria_label("File ending"), cx))),
             Source::Json => layout
-                .child(Field::new().label("Address").child(Input::new(&f.url).aria_label("Address")))
-                .child(Field::new().label("Version at").child(Input::new(&f.pointer).aria_label("Version at"))),
+                .child(Field::new().label("Address").child(self.form_part("url", Input::new(&f.url).aria_label("Address"), cx)))
+                .child(Field::new().label("Version at").child(self.form_part("pointer", Input::new(&f.pointer).aria_label("Version at"), cx))),
         };
         v_flex()
             .gap_4()
@@ -950,7 +955,8 @@ impl Gui {
                         .child(LiveRegion::new("form-error", e).assertive().flex_1().min_w_0().text_color(bad)),
                 )
             })
-            .child(
+            .child(self.form_part(
+                "actions",
                 h_flex()
                     .gap_2()
                     .justify_end()
@@ -964,7 +970,15 @@ impl Gui {
                             .label("Add app")
                             .on_click(cx.listener(|this, _, window, cx| this.submit_form(window, cx))),
                     ),
-            )
+                cx,
+            ))
+    }
+
+    /// A part of the Add app form that Tab can scroll into view, like a row of the list.
+    fn form_part(&self, key: &str, child: impl IntoElement, cx: &mut App) -> Div {
+        let key = format!("form:{key}");
+        let focus = self.row_handle(&key, cx);
+        div().w_full().relative().track_focus(&focus).tab_stop(false).child(track_bounds(&self.row_bounds, key)).child(child)
     }
 }
 

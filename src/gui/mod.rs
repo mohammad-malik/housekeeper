@@ -243,6 +243,8 @@ pub struct Gui {
     row_focus: std::cell::RefCell<HashMap<String, FocusHandle>>,
     /// The row holding keyboard focus at the last frame.
     focused_row: Option<String>,
+    /// Rows drawn in the current frame, so handles of rows that went away are dropped.
+    drawn_rows: std::cell::RefCell<std::collections::HashSet<String>>,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -311,6 +313,7 @@ impl Gui {
             reveal: None,
             row_focus: Default::default(),
             focused_row: None,
+            drawn_rows: Default::default(),
             _tasks: vec![receiver],
             _subscriptions: subscriptions,
         };
@@ -495,10 +498,10 @@ impl Gui {
                 let log_at = self.log.len();
                 self.log.push((kind, now(), format!("{name} {word}")));
                 self.log.extend(output.lines().map(|l| (LogKind::Output, String::new(), l.to_string())));
-                // Follow new lines while the log is open: unless "Show log" holds it at an entry,
-                // and always when it is already at its end (scrolled there by hand, say).
+                // Follow new lines only while the open log sits at its end, so someone reading
+                // further up (or at a "Show log" entry) keeps their place.
                 let at_end = self.log_scroll.offset().y <= -self.log_scroll.max_offset().y + px(1.);
-                if self.log_open && (self.log_focus.is_none() || at_end) {
+                if self.log_open && at_end {
                     self.log_focus = None;
                     self.log_scroll.scroll_to_bottom();
                 }
@@ -525,18 +528,35 @@ impl Gui {
         self.reveal = Some((format!("row:{name}"), 2));
     }
 
-    /// The focus handle of a row (`row:` or `entry:` plus the app's name).
+    /// The focus handle of a row (`row:` or `entry:` plus the app's name, or `form:` plus a
+    /// part of the Add app form).
     fn row_handle(&self, key: &str, cx: &mut App) -> FocusHandle {
+        self.drawn_rows.borrow_mut().insert(key.to_string());
         self.row_focus.borrow_mut().entry(key.to_string()).or_insert_with(|| cx.focus_handle()).clone()
     }
 
     /// When Tab moves focus into a row, scroll that row into view, so Space never acts on
-    /// something off screen. Called while drawing.
-    fn follow_focus(&mut self, window: &Window, cx: &App) {
-        let now = self.row_focus.borrow().iter().find(|(_, h)| h.contains_focused(window, cx)).map(|(k, _)| k.clone());
+    /// something off screen. A mouse press never scrolls: the row would move under the
+    /// pointer and the click would land elsewhere. Called while drawing.
+    fn follow_focus(&mut self, window: &mut Window, cx: &mut App) {
+        // Forget rows the last frame did not draw (another page, a filtered or removed app).
+        let drawn = self.drawn_rows.take();
+        self.row_focus.borrow_mut().retain(|k, _| drawn.contains(k));
+        self.row_bounds.borrow_mut().retain(|k, _| drawn.contains(k));
+        let rows = self.row_focus.borrow();
+        // A press on a row's empty space focuses the row itself, which holds no shortcuts.
+        let row_itself = rows.values().any(|h| h.is_focused(window));
+        let now = rows.iter().find(|(_, h)| h.contains_focused(window, cx)).map(|(k, _)| k.clone());
+        drop(rows);
+        if row_itself || window.focused(cx).is_none() {
+            window.focus(&self.focus, cx);
+            self.focused_row = None;
+            return;
+        }
         if now != self.focused_row {
             if let Some(key) = &now
                 && self.reveal.is_none()
+                && window.last_input_was_keyboard()
             {
                 // The row's place is known from the frame just drawn.
                 self.reveal = Some((key.clone(), 0));

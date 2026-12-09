@@ -7,7 +7,7 @@ use super::*;
 use core::prelude::v1::test;
 use gpui_kit::base::Root;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
-use gpui_kit::{TestAppContext, WindowHandle};
+use gpui_kit::{InputEvent as _, TestAppContext, WindowHandle};
 
 /// A demo window (nothing is run or saved) with its first check already answered.
 fn open(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<Gui>) {
@@ -355,4 +355,145 @@ fn tab_scrolls_a_focused_row_into_view(cx: &mut TestAppContext) {
     assert!(!visible(cx), "the last app starts below the fold");
     assert!(tab_to(&window, id, cx), "Tab reaches the last app's checkbox");
     assert!(visible(cx), "its row scrolled into view");
+}
+
+#[gpui_kit::test]
+fn the_log_keeps_its_place_while_read(cx: &mut TestAppContext) {
+    let (window, gui) = open_demo("states", Some(size(px(880.), px(440.))), cx);
+    click(&window, "activity", cx);
+    press(&window, "up", cx);
+    press(&window, "up", cx);
+    let (before, max) = gui.read_with(cx, |g, _| (g.log_scroll.offset().y, g.log_scroll.max_offset().y));
+    assert!(before > -max, "Up moved the log off its end");
+    with(&window, &gui, cx, |g, _, cx| {
+        g.receive(Msg::JobDone { name: "DemoMusic".into(), ok: true, output: "one\ntwo\nthree\nfour".into() }, cx);
+    });
+    frames(&window, cx);
+    assert_eq!(gui.read_with(cx, |g, _| g.log_scroll.offset().y), before, "the log stayed where it was being read");
+}
+
+#[gpui_kit::test]
+fn clicking_a_half_hidden_row_toggles_it(cx: &mut TestAppContext) {
+    let (window, gui) = open_demo("1", Some(size(px(880.), px(440.))), cx);
+    with(&window, &gui, cx, |g, window, cx| g.set_page(Page::Manage, window, cx));
+    let name = gui.read_with(cx, |g, _| {
+        let list = g.scroll.bounds();
+        let bounds = g.row_bounds.borrow();
+        let e = g.entries().into_iter().find(|e| bounds.get(&format!("entry:{}", e.name)).is_some_and(|r| r.bottom() > list.bottom() + px(20.)));
+        e.expect("an app below the fold").name.clone()
+    });
+    let key = format!("entry:{name}");
+    let check: &'static str = Box::leak(format!("check-{name}").into_boxed_str());
+    let checked = |cx: &mut TestAppContext| gui.read_with(cx, |g, _| g.entries().iter().find(|e| e.name == name).unwrap().checked);
+    for what in ["checkbox", "name"] {
+        // Scroll so the row sticks 20px out below the list, the top of its name and checkbox
+        // in view. Placed again each time: a toggle can move rows.
+        with(&window, &gui, cx, |g, _, cx| {
+            let list = g.scroll.bounds();
+            let row = g.row_bounds.borrow().get(&key).copied().unwrap();
+            let y = g.scroll.offset().y - (row.bottom() - list.bottom() - px(20.));
+            g.scroll.set_offset(point(px(0.), y));
+            cx.notify();
+        });
+        let (offset, list) = gui.read_with(cx, |g, _| (g.scroll.offset().y, g.scroll.bounds()));
+        let row = gui.read_with(cx, |g, _| g.row_bounds.borrow().get(&key).copied().unwrap());
+        assert!(row.bottom() > list.bottom() && row.top() + px(20.) < list.bottom(), "the row is half hidden");
+        // Neither the row nor its name is a test target: press and release by hand, drawing a
+        // frame in between as a real click does.
+        let position = if what == "name" {
+            row.origin + point(px(200.), px(14.))
+        } else {
+            let b = cx.update_window(window.into(), |_, window, _| window.find(check).bounds()).unwrap();
+            b.origin + point(b.size.width / 2., px(2.))
+        };
+        assert!(position.y < list.bottom(), "the {what} shows");
+        let was = checked(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            let modifiers = Modifiers::default();
+            window.dispatch_event(MouseMoveEvent { position, pressed_button: None, modifiers }.to_platform_input(), cx);
+            window.render_frame(cx);
+            let (button, click_count, first_mouse) = (MouseButton::Left, 1, false);
+            window.dispatch_event(MouseDownEvent { button, position, modifiers, click_count, first_mouse }.to_platform_input(), cx);
+            window.render_frame(cx);
+            window.dispatch_event(MouseUpEvent { button, position, modifiers, click_count }.to_platform_input(), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        frames(&window, cx);
+        assert_eq!(checked(cx), !was, "a click on the {what} toggled the app");
+        assert_eq!(gui.read_with(cx, |g, _| g.scroll.offset().y), offset, "the list did not move under the pointer");
+    }
+    assert!(state(&window, &gui, cx).0, "the window keeps the keys");
+    press(&window, "escape", cx);
+    assert_eq!(page(&gui, cx), Page::Updates, "Escape still leaves Manage apps");
+}
+
+#[gpui_kit::test]
+fn tab_keeps_the_add_form_in_view(cx: &mut TestAppContext) {
+    let (window, gui) = open_demo("1", Some(size(px(600.), px(440.))), cx);
+    with(&window, &gui, cx, |g, window, cx| {
+        g.set_page(Page::Manage, window, cx);
+        g.open_form(window, cx);
+    });
+    let visible = |cx: &mut TestAppContext| {
+        gui.read_with(cx, |g, _| {
+            let list = g.scroll.bounds();
+            let part = g.row_bounds.borrow().get("form:actions").copied().expect("the action row was drawn");
+            part.top() >= list.top() && part.bottom() <= list.bottom()
+        })
+    };
+    assert!(!visible(cx), "the buttons start below the fold");
+    assert!(tab_to(&window, "submit-add", cx), "Tab reaches Add app");
+    assert!(visible(cx), "the Add app button scrolled into view");
+}
+
+
+#[gpui_kit::test]
+fn clicking_a_half_hidden_field_leaves_the_form_still(cx: &mut TestAppContext) {
+    let (window, gui) = open_demo("1", Some(size(px(600.), px(440.))), cx);
+    with(&window, &gui, cx, |g, window, cx| {
+        g.set_page(Page::Manage, window, cx);
+        g.open_form(window, cx);
+    });
+    press(&window, "escape", cx);
+    // Scroll so the File ending box sticks 10px out above the list.
+    with(&window, &gui, cx, |g, _, cx| {
+        let list = g.scroll.bounds();
+        let part = g.row_bounds.borrow().get("form:asset").copied().expect("File ending was drawn");
+        let y = g.scroll.offset().y - (part.top() - list.top() + px(10.));
+        g.scroll.set_offset(point(px(0.), y));
+        cx.notify();
+    });
+    let (offset, part) = gui.read_with(cx, |g, _| (g.scroll.offset().y, g.row_bounds.borrow().get("form:asset").copied().unwrap()));
+    let position = point(part.center().x, part.bottom() - px(6.));
+    cx.update_window(window.into(), |_, window, cx| {
+        let modifiers = Modifiers::default();
+        window.dispatch_event(MouseMoveEvent { position, pressed_button: None, modifiers }.to_platform_input(), cx);
+        window.render_frame(cx);
+        let (button, click_count, first_mouse) = (MouseButton::Left, 1, false);
+        window.dispatch_event(MouseDownEvent { button, position, modifiers, click_count, first_mouse }.to_platform_input(), cx);
+        window.render_frame(cx);
+        window.dispatch_event(MouseUpEvent { button, position, modifiers, click_count }.to_platform_input(), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    frames(&window, cx);
+    assert!(state(&window, &gui, cx).1, "the click put the cursor in the field");
+    assert_eq!(gui.read_with(cx, |g, _| g.scroll.offset().y), offset, "the form did not move under the pointer");
+}
+
+#[gpui_kit::test]
+fn a_focused_row_that_goes_away_hands_back_the_keys(cx: &mut TestAppContext) {
+    let (window, gui) = open(cx);
+    with(&window, &gui, cx, |g, window, cx| g.set_page(Page::Manage, window, cx));
+    let first = gui.read_with(cx, |g, _| g.entries()[0].name.clone());
+    let id: &'static str = Box::leak(format!("check-{first}").into_boxed_str());
+    assert!(tab_to(&window, id, cx), "Tab reaches the first app");
+    // The filter hides that app while its checkbox has focus.
+    with(&window, &gui, cx, |g, window, cx| g.filter.update(cx, |s, cx| s.set_value("no app is called this", window, cx)));
+    let gone = cx.update_window(window.into(), |_, window, _| window.try_find(id).is_none()).unwrap();
+    assert!(gone, "the filter hid the app");
+    assert_eq!(state(&window, &gui, cx), (true, false), "the window has the keys again");
+    press(&window, "escape", cx);
+    assert_eq!(page(&gui, cx), Page::Updates, "Escape still leaves Manage apps");
 }
