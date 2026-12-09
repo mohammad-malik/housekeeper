@@ -30,6 +30,14 @@ fn read(path: &Path, inner: &str) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
+/// Read every file in the image to prove it is whole. Run on a download before it is installed:
+/// a cut-off or corrupted file can still start like an AppImage.
+pub fn validate(path: &Path) -> Result<(), String> {
+    list(path)?;
+    let p = path.to_str().ok_or("path is not valid UTF-8")?;
+    run_bytes(600, "7z", &["t", p]).map(|_| ()).map_err(|_| "the download is damaged: its files don't read back whole".to_string())
+}
+
 /// Does a file inside the AppImage contain `version` as a whole version string
 /// (so "0.31.0" doesn't match "10.31.0" or "0.31.01")? `Err` if the file can't be read.
 pub fn contains(path: &Path, inner: &str, version: &str) -> Result<bool, String> {

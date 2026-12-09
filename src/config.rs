@@ -435,7 +435,7 @@ impl App {
         let mut found = found;
         if let Some(f) = &mut found {
             if let (Some(file), Some(inner)) = (&f.search, &self.version_in) {
-                match appimage::contains(file, inner, &clean(&latest)) {
+                match appimage::contains(file, inner, &self.normalize(&latest)) {
                     Ok(true) => f.version = Some(latest.clone()),
                     // Not the latest. A version from the file name or an old record is still worth
                     // comparing (it may be newer than upstream); one equal to the latest is contradicted.
@@ -452,14 +452,14 @@ impl App {
         row = match found {
             None => {
                 row.status = Status::NotInstalled;
-                row.latest = Some(clean(&latest));
+                row.latest = Some(self.normalize(&latest));
                 row.fix = Some(if self.can_get() { get_cmd.clone() } else { page.clone().unwrap_or_default() })
                     .filter(|f| !f.is_empty());
                 row
             }
             Some(Found { version: None, .. }) => {
                 row.status = Status::Unknown;
-                row.latest = Some(clean(&latest));
+                row.latest = Some(self.normalize(&latest));
                 let mark = format!("`upcheck mark {} <version>`", shell_word(&self.name));
                 row.note = Some(if self.can_get() {
                     format!("installed version unknown. Run `{get_cmd}` once, or {mark}.")

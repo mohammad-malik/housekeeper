@@ -340,7 +340,6 @@ fn get(cfg: &Config, name: &str) -> Result<(), String> {
 
     // Fail before downloading if the result couldn't be recorded or found again.
     let state = config::load_state()?;
-    config::check_state_writable()?;
     let release = upstream::github(repo)?;
     // Same decision as the report: only an app the check calls up to date is left alone.
     // A file it can't read, an unknown version or a different build gets the download.
@@ -355,6 +354,7 @@ fn get(cfg: &Config, name: &str) -> Result<(), String> {
         }
         return Ok(());
     }
+    config::check_state_writable()?;
     let version = app.normalize(&release.version);
     let suffix_l = suffix.to_lowercase();
     let asset = release
@@ -412,7 +412,7 @@ fn get_into(
     verify(&tmp, asset.sha256.as_deref(), kind)?;
     match &asset.sha256 {
         Some(_) => println!("Checksum matches the one GitHub lists."),
-        None => println!("GitHub lists no checksum for this file, so only its type was checked."),
+        None => println!("GitHub lists no checksum for this file, so only its contents were checked."),
     }
 
     match (kind, target) {
@@ -472,6 +472,9 @@ fn verify(path: &Path, sha256: Option<&str>, kind: &str) -> Result<(), String> {
         if got != want {
             return Err(format!("the download is damaged: SHA-256 is {got}, GitHub lists {want}"));
         }
+    }
+    if kind == "appimage" {
+        appimage::validate(path)?;
     }
     Ok(())
 }
@@ -635,8 +638,9 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), image(b"two"));
         assert_eq!(std::fs::read(&backup).unwrap(), image(b"one"));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "no leftover temp files");
-        // Downloads: an AppImage needs its header; a checksum must match.
-        assert!(verify(&new, None, "appimage").is_ok());
+        // Downloads: an AppImage needs its header and a whole image; a checksum must match.
+        let err = verify(&new, None, "appimage").unwrap_err();
+        assert!(err.contains("damaged") || err.contains("7z"), "header alone isn't enough: {err}");
         std::fs::write(&new, b"\x7fELF\x02\x01\x01\x00\x00\x00\x00 plain program").unwrap();
         assert!(verify(&new, None, "appimage").is_err());
         std::fs::write(&new, b"<html>").unwrap();
