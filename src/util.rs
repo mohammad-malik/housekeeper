@@ -135,7 +135,9 @@ pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
     ];
     run_input(50, "curl", &args, curl_config(url)).map_err(|e| {
         if url.starts_with("https://api.github.com/") && (e.contains("403") || e.contains("429")) {
-            "GitHub's hourly limit was hit. Wait an hour, or set GITHUB_TOKEN.".to_string()
+            "GitHub's API hourly limit was hit. Wait an hour, or set GITHUB_TOKEN.".to_string()
+        } else if url.starts_with("https://api.github.com/") && e.contains("401") {
+            "GitHub's API refused GITHUB_TOKEN (expired or wrong?).".to_string()
         } else {
             format!("download failed: {url} ({e})")
         }
@@ -172,6 +174,15 @@ pub fn download_to(url: &str, dest: &Path) -> Result<(), String> {
     } else {
         Err(format!("download failed: {url}"))
     }
+}
+
+/// Can files be created in `dir`? Checked before a long download.
+pub fn writable_dir(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
+    let probe = dir.join(format!(".upcheck-probe-{}", std::process::id()));
+    std::fs::File::create(&probe).map_err(|e| format!("can't write to {}: {e}", dir.display()))?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
 }
 
 /// SHA-256 of a file, as lowercase hex.

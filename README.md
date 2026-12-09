@@ -18,10 +18,12 @@ version from the .desktop file, app.asar or file name).
 
 GitHub versions come from the public `releases/latest` page, so checks don't
 use up GitHub's 60-calls-an-hour API limit. `get` uses the API (for file
-checksums) and falls back to the release page when the limit is hit.
+checksums) and falls back to the release page when the API refuses.
 
-`get` checks the download (SHA-256 when GitHub lists one; AppImages must be
-ELF programs), swaps the file in atomically, keeps the old one as `.old`, and
+`get` only downloads when the check would not call the app up to date, so it
+also repairs a damaged AppImage. It checks the download (SHA-256 when GitHub
+lists one; AppImages must have the AppImage header), swaps the file in
+atomically, keeps the old one as `.old` (restored if anything fails), and
 records the version tied to that exact file. `mark` does the same for apps
 whose version upcheck can't read. If the file changes later, the record is
 ignored.

@@ -57,8 +57,10 @@ impl Row {
     /// Like `versions`, with the order worked out by the caller (e.g. RPM's rules).
     pub fn versions_by(mut self, installed: &str, latest: &str, exact: bool, order: Option<Ordering>) -> Row {
         use crate::util::{clean, has_number, strip_v};
-        self.installed = Some(clean(installed));
-        self.latest = Some(clean(latest));
+        // Build IDs are shown as they are; other versions without a name prefix.
+        let show = |v: &str| if exact { strip_v(v) } else { clean(v) };
+        self.installed = Some(show(installed));
+        self.latest = Some(show(latest));
         self.status = if exact {
             // Build IDs: only a leading "v" is ignored, so "beta-2.0" and "stable-2.0" differ.
             if strip_v(installed) == strip_v(latest) { Status::UpToDate } else { Status::Update }
@@ -68,7 +70,7 @@ impl Row {
             self.status = Status::Error;
             self.note = Some(format!(
                 "the latest version \"{}\" has no number, so upcheck can't tell whether it changed. \
-                 If it is a build ID that changes with every release, set `exact = true`.",
+                 If it is a build ID that changes with every release, track the app in sources.toml with `exact = true`.",
                 latest.trim()
             ));
             return self;
@@ -150,6 +152,9 @@ mod tests {
         assert_eq!(Row::new("x", "y").versions("continuous", "continuous", true).status, Status::UpToDate);
         assert_eq!(Row::new("x", "y").versions("continuous", "continuous", false).status, Status::Error);
         assert_eq!(Row::new("x", "y").versions("beta-2.0", "stable-2.0", true).status, Status::Update);
+        let r = Row::new("x", "y").versions("beta-2.0", "beta-2.0", true);
+        assert_eq!((r.status, r.latest.as_deref()), (Status::UpToDate, Some("beta-2.0")));
+        assert_eq!(Row::new("x", "y").versions("1.0", "t3code-v1.1", false).latest.as_deref(), Some("1.1"));
         // The caller's order wins (RPM: dropping a "v" is a real change).
         let r = Row::new("x", "y").versions_by("v1.0-1", "1.0-1", false, Some(Ordering::Less));
         assert_eq!(r.status, Status::Update);

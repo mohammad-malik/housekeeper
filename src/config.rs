@@ -4,7 +4,7 @@
 use crate::appimage;
 use crate::model::{Row, Status};
 use crate::upstream;
-use crate::util::{clean, expand, xdg_dir};
+use crate::util::{clean, expand, strip_v, xdg_dir};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
@@ -102,7 +102,10 @@ fn parse(text: &str) -> Result<Config, String> {
             Some(format!("{n}: asset only works with github"))
         } else if app.version_in.is_some() && app.installed_appimage.is_none() {
             Some(format!("{n}: version_in only works with installed_appimage"))
-        } else if app.github.as_deref().is_some_and(|g| g.split('/').filter(|p| !p.is_empty()).count() != 2 || g.contains(':')) {
+        } else if app.github.as_deref().is_some_and(|g| {
+            let parts: Vec<&str> = g.split('/').collect();
+            parts.len() != 2 || parts.iter().any(|p| p.trim().is_empty() || p.contains(char::is_whitespace)) || g.contains(':')
+        }) {
             Some(format!("{n}: github should be \"owner/repo\", not a URL"))
         } else if app.json_pointer.as_deref().is_some_and(|p| !p.starts_with('/')) {
             Some(format!("{n}: json_pointer must start with /, e.g. \"/version\""))
@@ -117,6 +120,8 @@ fn parse(text: &str) -> Result<Config, String> {
             Some(format!("{n}: an AppImage asset needs installed_appimage, the path `upcheck get` installs to"))
         } else if app.asset.as_deref().is_some_and(|a| a.to_lowercase().ends_with(".flatpak")) && app.installed_flatpak.is_none() {
             Some(format!("{n}: a .flatpak asset needs installed_flatpak, so upcheck can find it after `upcheck get`"))
+        } else if app.asset.as_deref().is_some_and(|a| a.trim().is_empty()) {
+            Some(format!("{n}: asset is empty"))
         } else if app.installed_version.as_deref().is_some_and(|v| v.trim().is_empty()) {
             Some(format!("{n}: installed_version is empty"))
         } else if [&app.installed_appimage, &app.installed_file]
@@ -171,14 +176,8 @@ fn read_state(path: &Path) -> Result<State, String> {
 pub fn check_state_writable() -> Result<(), String> {
     let path = state_path();
     let dir = path.parent().ok_or("bad state path")?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join("installed.lock"))
-        .map(|_| ())
-        .map_err(|e| format!("can't write upcheck's saved versions in {}: {e}", dir.display()))
+    // The record is written as a new file and renamed, so the folder itself must be writable.
+    crate::util::writable_dir(dir).map_err(|e| format!("can't save upcheck's versions: {e}"))
 }
 
 /// Remember `version` for `name`, tied to `file` when given. Locked and written atomically,
@@ -386,7 +385,26 @@ impl App {
         self.presence(state).map(|f| f.version)
     }
 
+    /// The form a version is stored and shown in: build IDs (`exact`) only lose a leading `v`.
+    pub fn normalize(&self, v: &str) -> String {
+        if self.exact { strip_v(v) } else { clean(v) }
+    }
+
+    /// Do two versions name the same release, by this app's rules?
+    pub fn same_version(&self, a: &str, b: &str) -> bool {
+        if self.exact {
+            strip_v(a) == strip_v(b)
+        } else {
+            crate::util::compare(a, b) == Some(std::cmp::Ordering::Equal)
+        }
+    }
+
     pub fn check(&self, state: &State) -> Row {
+        self.check_with(state, || self.latest())
+    }
+
+    /// The check, with the latest version supplied by the caller (`get` already has it).
+    pub fn check_with(&self, state: &State, latest: impl FnOnce() -> Result<(String, Option<String>), String>) -> Row {
         let has_source = self.github.is_some() || self.json_url.is_some() || self.rpm_repo.is_some();
         let found = self.presence(state);
         let kind = found.as_ref().map_or(self.configured_kind(), |f| f.kind);
@@ -410,7 +428,7 @@ impl App {
             row.installed = found.and_then(|f| f.version);
             return row;
         }
-        let (latest, page) = match self.latest() {
+        let (latest, page) = match latest() {
             Ok(l) => l,
             Err(e) => return failed(e, found.and_then(|f| f.version)),
         };
@@ -421,9 +439,10 @@ impl App {
                     Ok(true) => f.version = Some(latest.clone()),
                     // Not the latest. A version from the file name or an old record is still worth
                     // comparing (it may be newer than upstream); one equal to the latest is contradicted.
+                    // Without one, upcheck only knows the build differs, not whether it's older.
                     Ok(false) => {
-                        let differs = |v: &String| crate::util::compare(v, &latest) != Some(std::cmp::Ordering::Equal);
-                        f.version = Some(f.version.take().filter(differs).unwrap_or_else(|| "older build".into()));
+                        let differs = |v: &String| !self.same_version(v, &latest);
+                        f.version = Some(f.version.take().filter(differs).unwrap_or_else(|| "different build".into()));
                     }
                     Err(e) => return failed(format!("couldn't search {inner}: {e}"), f.version.clone()),
                 }
@@ -453,7 +472,9 @@ impl App {
                 // RPM repos publish version-release; compare by RPM's rules whatever the install kind
                 // (a missing release on one side is ignored).
                 if self.rpm_repo.is_some() {
-                    let order = Some(crate::util::rpm_compare(&v, &latest));
+                    // A version read elsewhere than RPM may carry a "v" the repo doesn't, or the reverse.
+                    let (a, b) = if kind == "rpm" { (v.clone(), latest.clone()) } else { (strip_v(&v), strip_v(&latest)) };
+                    let order = Some(crate::util::rpm_compare(&a, &b));
                     row.versions_by(&v, &latest, self.exact, order)
                 } else {
                     row.versions(&v, &latest, self.exact)
@@ -537,6 +558,32 @@ mod tests {
         assert!(parse("[[app]]\nname = \"A\"\nasset = \"x.AppImage\"\n").is_err());
         assert!(parse("ignored = []\n").is_err());
         assert!(parse("[[app]]\nname = \"A\"\ngithub = \"o/r\"\nrpm_repo = \"https://x\"\ninstalled_rpm = \"a\"\n").is_err());
+        assert!(parse(&format!("{ok}github = \"o/r/\"\n")).is_err());
+        assert!(parse(&format!("{ok}github = \"o/r\"\nasset = \" \"\n")).is_err());
+        assert!(parse(&format!("{ok}github = \"o/r\"\nasset = \"x86_64.tar.gz\"\n")).is_ok());
+    }
+
+    #[test]
+    fn checks_against_a_given_latest_version() {
+        let state = State::new();
+        let status = |app: App, latest: &str| app.check_with(&state, || Ok((latest.to_string(), None))).status;
+        let app = |installed: &str, exact: bool| App {
+            name: "A".into(),
+            installed_version: Some(installed.into()),
+            github: Some("o/r".into()),
+            exact,
+            ..Default::default()
+        };
+        assert_eq!(status(app("beta-2.0", true), "beta-2.0"), Status::UpToDate);
+        assert_eq!(status(app("2.0", true), "beta-2.0"), Status::Update);
+        assert_eq!(status(app("1.0", false), "t3code-v1.0"), Status::UpToDate);
+        assert_eq!(status(app("1.1", false), "v1.0"), Status::UpToDate);
+        // An RPM repo's "v" tag against a version that didn't come from RPM.
+        let rpm = App { rpm_repo: Some("https://x".into()), rpm_name: Some("warp".into()), github: None, ..app("0.2026.12.02", false) };
+        assert_eq!(status(rpm, "v0.2026.12.09"), Status::Update);
+        assert!(!app("beta-2.0", true).same_version("vbeta-2.0", "beta-2.0"));
+        assert_eq!(app("beta-2.0", true).normalize("beta-2.0"), "beta-2.0");
+        assert_eq!(app("1", false).normalize("t3code-v0.1.15"), "0.1.15");
     }
 
     #[test]

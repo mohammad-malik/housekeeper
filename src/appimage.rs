@@ -33,11 +33,7 @@ fn read(path: &Path, inner: &str) -> Result<Vec<u8>, String> {
 /// Does a file inside the AppImage contain `version` as a whole version string
 /// (so "0.31.0" doesn't match "10.31.0" or "0.31.01")? `Err` if the file can't be read.
 pub fn contains(path: &Path, inner: &str, version: &str) -> Result<bool, String> {
-    let p = path.to_str().ok_or("path is not valid UTF-8")?;
-    if !have("7z") {
-        return Err("7z isn't installed, so upcheck can't look inside AppImages".into());
-    }
-    let listing = String::from_utf8_lossy(&run_bytes(60, "7z", &["l", "-slt", p])?).into_owned();
+    let listing = list(path)?;
     let files = entries(&listing);
     let inner = inner.trim_start_matches('/');
     if !files.iter().any(|e| e.path == inner) {
@@ -82,6 +78,28 @@ fn contains_version(data: &[u8], needle: &[u8]) -> bool {
 struct Entry<'a> {
     path: &'a str,
     symlink: bool,
+}
+
+/// 7z's listing of the files in an AppImage. A damaged or cut-off file can make 7z find
+/// some other small archive inside it, so only an AppImage's own image counts as read.
+fn list(path: &Path) -> Result<String, String> {
+    let p = path.to_str().ok_or("path is not valid UTF-8")?;
+    if !have("7z") {
+        return Err("7z isn't installed, so upcheck can't look inside AppImages".into());
+    }
+    let listing = String::from_utf8_lossy(&run_bytes(60, "7z", &["l", "-slt", p])?).into_owned();
+    image_type_ok(&listing)?;
+    Ok(listing)
+}
+
+/// AppImages hold a SquashFS image (type 2) or an ISO 9660 one (type 1).
+fn image_type_ok(listing: &str) -> Result<(), String> {
+    let kind = listing.lines().find_map(|l| l.strip_prefix("Type = ")).unwrap_or("nothing").trim();
+    if ["squashfs", "iso"].iter().any(|k| kind.to_lowercase().starts_with(k)) {
+        Ok(())
+    } else {
+        Err(format!("it holds no AppImage image (7z found {kind}), so it may be damaged or incomplete"))
+    }
 }
 
 fn entries(listing: &str) -> Vec<Entry<'_>> {
@@ -156,13 +174,8 @@ fn desktop_fields(text: &str) -> (Option<String>, Option<String>) {
 
 pub fn inspect(path: &Path) -> Info {
     let mut info = Info::default();
-    let listing = match path.to_str().ok_or_else(|| "path is not valid UTF-8".to_string()).and_then(|p| {
-        if !have("7z") {
-            return Err("7z isn't installed, so upcheck can't look inside AppImages".into());
-        }
-        run_bytes(60, "7z", &["l", "-slt", p])
-    }) {
-        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+    let listing = match list(path) {
+        Ok(l) => l,
         Err(e) => {
             info.error = Some(e);
             info.version = name_version(path);
@@ -271,6 +284,14 @@ mod tests {
         assert!(contains_version(b"v2.0-1 ", b"2.0"));
         assert!(contains_version(b"0.131.0+g4f9ec1e\0", b"0.131.0+g4f9ec1e"));
         assert!(!contains_version(b"x", b""));
+    }
+
+    #[test]
+    fn only_appimage_images_count() {
+        assert!(image_type_ok("Path = /x\nType = SquashFS\n").is_ok());
+        assert!(image_type_ok("Path = /x\nType = Iso\n").is_ok());
+        assert!(image_type_ok("Path = /x\nType = zstd\nWARNINGS:\n").is_err());
+        assert!(image_type_ok("").is_err());
     }
 
     #[test]

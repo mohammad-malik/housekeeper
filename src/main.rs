@@ -139,6 +139,11 @@ pub fn collect(cfg: &Config, distrobox: bool) -> Vec<Row> {
         for r in rows.iter_mut().filter(|r| r.status == Status::Unknown) {
             r.note = Some("installed version unknown, and the saved-versions file is damaged (see below).".into());
         }
+        for r in rows.iter_mut().filter(|r| r.status == Status::Error) {
+            if let Some(n) = r.note.as_mut().filter(|n| n.contains("`upcheck mark")) {
+                n.push_str(" First fix the saved-versions file (see below).");
+            }
+        }
     }
     rows.extend(state_error);
     rows.retain(|r| !ignore.contains(&r.name.to_lowercase()));
@@ -198,15 +203,22 @@ fn report(rows: &[Row], all: bool, p: &Paint) -> String {
     };
 
     let updates = pick(Status::Update);
-    let failed = pick(Status::Error).len();
+    let (failed, unknown) = (pick(Status::Error).len(), pick(Status::Unknown).len());
     if !updates.is_empty() {
         out.push(p.yellow(&p.bold(&format!("Updates available ({})", updates.len()))));
         for r in &updates {
             line(&mut out, r, format!("{} → {}", v(&r.installed), p.bold(&v(&r.latest))));
         }
-    } else if failed > 0 {
-        let s = if failed == 1 { "" } else { "s" };
-        out.push(p.yellow(&p.bold(&format!("No updates found, but {failed} check{s} failed (see below)."))));
+    } else if failed + unknown > 0 {
+        let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        let mut gaps = vec![];
+        if failed > 0 {
+            gaps.push(plural(failed, "check failed", "checks failed"));
+        }
+        if unknown > 0 {
+            gaps.push(plural(unknown, "app has an unknown version", "apps have an unknown version"));
+        }
+        out.push(p.yellow(&p.bold(&format!("No updates found, but {} (see below).", gaps.join(" and ")))));
     } else {
         out.push(p.green(&p.bold("Everything is up to date.")));
     }
@@ -282,7 +294,7 @@ fn find_app<'a>(cfg: &'a Config, name: &str) -> Result<&'a App, String> {
 /// Record the installed version of a tracked app, tied to its AppImage file if it has one.
 fn mark(cfg: &Config, name: &str, version: &str) -> Result<(), String> {
     let app = find_app(cfg, name)?;
-    let version = util::clean(version);
+    let version = app.normalize(version);
     if version.is_empty() {
         return Err("the version can't be empty".into());
     }
@@ -296,7 +308,7 @@ fn mark(cfg: &Config, name: &str, version: &str) -> Result<(), String> {
     let state = config::load_state()?;
     match app.detected_version(&state) {
         None => println!("Note: {} isn't installed where sources.toml says, so this has no effect yet.", app.name),
-        Some(Some(v)) if util::compare(&v, &version) != Some(std::cmp::Ordering::Equal) => println!(
+        Some(Some(v)) if !app.same_version(&v, &version) => println!(
             "Note: upcheck reads version {v} from the app itself, and that takes priority over this record."
         ),
         _ => {}
@@ -330,12 +342,20 @@ fn get(cfg: &Config, name: &str) -> Result<(), String> {
     let state = config::load_state()?;
     config::check_state_writable()?;
     let release = upstream::github(repo)?;
-    if let Some(Some(v)) = app.detected_version(&state) {
-        if util::compare(&v, &release.version) == Some(std::cmp::Ordering::Equal) {
-            println!("{} is already on {}. Nothing to do.", app.name, release.version);
-            return Ok(());
+    // Same decision as the report: only an app the check calls up to date is left alone.
+    // A file it can't read, an unknown version or a different build gets the download.
+    let now = app.check_with(&state, || Ok((release.version.clone(), Some(release.page.clone()))));
+    if now.status == Status::UpToDate {
+        let installed = now.installed.as_deref().unwrap_or("?");
+        let latest = now.latest.as_deref().unwrap_or("?");
+        if app.same_version(installed, latest) {
+            println!("{} is already on {latest}. Nothing to do.", app.name);
+        } else {
+            println!("{} is on {installed}, newer than the latest release ({latest}). Nothing to do.", app.name);
         }
+        return Ok(());
     }
+    let version = app.normalize(&release.version);
     let suffix_l = suffix.to_lowercase();
     let asset = release
         .assets
@@ -366,13 +386,13 @@ fn get(cfg: &Config, name: &str) -> Result<(), String> {
     };
 
     if let Some(t) = &target {
-        writable_dir(t.parent().ok_or("bad install path")?)?;
+        util::writable_dir(t.parent().ok_or("bad install path")?)?;
     }
 
     // A folder per run, so two `get`s at once never share a file.
     let work = cache.join(format!("get-{}", std::process::id()));
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
-    let result = get_into(app, &release.version, asset, file, kind, target.as_deref(), &work);
+    let result = get_into(app, &version, asset, file, kind, target.as_deref(), &work);
     let _ = std::fs::remove_dir_all(&work);
     result
 }
@@ -407,20 +427,18 @@ fn get_into(
             if !status.success() {
                 return Err("flatpak install failed".into());
             }
-            config::save_state_version(&app.name, version, None)?;
+            // Flatpak itself knows the installed version; the record is only a fallback.
+            if let Err(e) = config::save_state_version(&app.name, version, None) {
+                eprintln!("Warning: installed, but couldn't record the version ({e}).");
+            }
         }
         ("appimage", Some(target)) => {
-            let backup = replace_file(&tmp, target)?;
+            let swap = replace_file(&tmp, target)?;
             if let Err(e) = config::save_state_version(&app.name, version, Some(target)) {
                 // Without the record the new file would look like the old version: undo the swap.
-                let undo = match &backup {
-                    Some(b) => std::fs::rename(b, target),
-                    None => std::fs::remove_file(target),
-                };
-                let undone = if undo.is_ok() { "the old file is back in place" } else { "the new file was left in place" };
-                return Err(format!("couldn't record the new version ({e}); {undone}"));
+                return Err(format!("couldn't record the new version ({e}); {}", swap.undo(target)));
             }
-            if let Some(b) = backup {
+            if let Some(b) = swap.keep() {
                 println!("Old version kept at {}", b.display());
             }
             println!("Installed {}", target.display());
@@ -438,15 +456,16 @@ fn get_into(
 
 /// Check a download: its SHA-256 when GitHub lists one, and that an AppImage is an ELF program.
 fn verify(path: &Path, sha256: Option<&str>, kind: &str) -> Result<(), String> {
-    let mut head = [0u8; 4];
+    let mut head = [0u8; 11];
     let n = std::fs::File::open(path)
         .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
         .map_err(|e| format!("{}: {e}", path.display()))?;
     if n == 0 {
         return Err("the download is empty".into());
     }
-    if kind == "appimage" && head != *b"\x7fELF" {
-        return Err("the download is not an AppImage (no ELF header)".into());
+    // An AppImage is an ELF program with "AI" and its type (1 or 2) at byte 8.
+    if kind == "appimage" && (n < head.len() || head[..4] != *b"\x7fELF" || head[8..10] != *b"AI" || !matches!(head[10], 1 | 2)) {
+        return Err("the download is not an AppImage".into());
     }
     if let Some(want) = sha256 {
         let got = util::sha256(path)?;
@@ -469,15 +488,6 @@ fn flatpak_scope(id: Option<&str>) -> &'static str {
     }
 }
 
-/// Can files be created in `dir`? Checked before a long download.
-fn writable_dir(dir: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
-    let probe = dir.join(format!(".upcheck-probe-{}", std::process::id()));
-    std::fs::File::create(&probe).map_err(|e| format!("can't write to {}: {e}", dir.display()))?;
-    let _ = std::fs::remove_file(&probe);
-    Ok(())
-}
-
 /// Remove download folders left by `get` runs that were interrupted more than a day ago.
 fn clean_stale(cache: &Path) {
     let day = std::time::Duration::from_secs(24 * 3600);
@@ -489,10 +499,43 @@ fn clean_stale(cache: &Path) {
     }
 }
 
+/// A finished file swap, until it is kept or undone.
+struct Swap {
+    /// The replaced file, now at `<name>.old`.
+    backup: Option<PathBuf>,
+    /// An earlier `<name>.old`, set aside until the swap is kept.
+    earlier: Option<(PathBuf, PathBuf)>,
+}
+
+impl Swap {
+    /// Keep the new file: the earlier backup is no longer needed.
+    fn keep(self) -> Option<PathBuf> {
+        if let Some((aside, _)) = &self.earlier {
+            let _ = std::fs::remove_file(aside);
+        }
+        self.backup
+    }
+
+    /// Put everything back as it was. Returns what happened, for the error message.
+    fn undo(self, target: &Path) -> &'static str {
+        let undone = match &self.backup {
+            Some(b) => std::fs::rename(b, target).is_ok(),
+            None => std::fs::remove_file(target).is_ok(),
+        };
+        if let Some((aside, old)) = &self.earlier {
+            let _ = std::fs::rename(aside, old);
+        }
+        match (undone, self.backup.is_some()) {
+            (true, true) => "the old file is back in place",
+            (true, false) => "the new file was removed",
+            (false, _) => "the new file was left in place",
+        }
+    }
+}
+
 /// Put `new` at `target` without ever leaving `target` missing or half-written:
 /// copy next to it, make it executable, keep the old file as `.old`, then rename into place.
-/// Returns the backup's path, if there was an old file.
-fn replace_file(new: &Path, target: &Path) -> Result<Option<PathBuf>, String> {
+fn replace_file(new: &Path, target: &Path) -> Result<Swap, String> {
     use std::os::unix::fs::PermissionsExt;
     let dir = target.parent().ok_or("bad install path")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -508,21 +551,41 @@ fn replace_file(new: &Path, target: &Path) -> Result<Option<PathBuf>, String> {
         return Err(format!("couldn't write {}: {e}", staging.display()));
     }
     let backup = target.exists().then(|| dir.join(format!("{name}.old")));
+    let mut earlier = None;
     if let Some(b) = &backup {
+        // Set an earlier backup aside rather than delete it, in case this swap is undone.
+        if b.symlink_metadata().is_ok() {
+            let aside = dir.join(format!(".{name}.old.upcheck-{}", std::process::id()));
+            if let Err(e) = std::fs::rename(b, &aside) {
+                let _ = std::fs::remove_file(&staging);
+                return Err(format!("couldn't move {} aside: {e}", b.display()));
+            }
+            earlier = Some((aside, b.clone()));
+        }
         // A hard link keeps the old file at `target` until the rename below replaces it.
-        let _ = std::fs::remove_file(b);
         if std::fs::hard_link(target, b).is_err() {
             if let Err(e) = std::fs::copy(target, b) {
+                let _ = std::fs::remove_file(b);
                 let _ = std::fs::remove_file(&staging);
+                if let Some((aside, old)) = &earlier {
+                    let _ = std::fs::rename(aside, old);
+                }
                 return Err(format!("couldn't back up {}: {e}", target.display()));
             }
         }
     }
-    std::fs::rename(&staging, target).map_err(|e| {
+    let swap = Swap { backup, earlier };
+    if let Err(e) = std::fs::rename(&staging, target) {
         let _ = std::fs::remove_file(&staging);
-        format!("couldn't replace {}: {e}", target.display())
-    })?;
-    Ok(backup)
+        if let Some(b) = &swap.backup {
+            let _ = std::fs::remove_file(b);
+        }
+        if let Some((aside, old)) = &swap.earlier {
+            let _ = std::fs::rename(aside, old);
+        }
+        return Err(format!("couldn't replace {}: {e}", target.display()));
+    }
+    Ok(swap)
 }
 
 #[cfg(test)]
@@ -551,18 +614,41 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("upcheck-replace-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (new, target) = (dir.join("download"), dir.join("App-1.0.AppImage"));
-        std::fs::write(&new, b"\x7fELF new").unwrap();
-        assert_eq!(replace_file(&new, &target).unwrap(), None);
-        std::fs::write(&new, b"\x7fELF newer").unwrap();
-        let backup = replace_file(&new, &target).unwrap().unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), b"\x7fELF newer");
-        assert_eq!(std::fs::read(&backup).unwrap(), b"\x7fELF new");
+        let image = |tail: &[u8]| [b"\x7fELF\x02\x01\x01\x00AI\x02".as_slice(), tail].concat();
+        // First install: nothing to back up; undo removes it.
+        std::fs::write(&new, image(b"one")).unwrap();
+        let swap = replace_file(&new, &target).unwrap();
+        assert_eq!(swap.undo(&target), "the new file was removed");
+        assert!(!target.exists());
+        assert_eq!(replace_file(&new, &target).unwrap().keep(), None);
+        // Second: the old file becomes `.old`.
+        std::fs::write(&new, image(b"two")).unwrap();
+        let backup = replace_file(&new, &target).unwrap().keep().unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), image(b"two"));
+        assert_eq!(std::fs::read(&backup).unwrap(), image(b"one"));
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o755);
+        // An undone swap restores both the file and the earlier backup.
+        std::fs::write(&new, image(b"three")).unwrap();
+        let swap = replace_file(&new, &target).unwrap();
+        assert_eq!(swap.undo(&target), "the old file is back in place");
+        assert_eq!(std::fs::read(&target).unwrap(), image(b"two"));
+        assert_eq!(std::fs::read(&backup).unwrap(), image(b"one"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "no leftover temp files");
+        // Downloads: an AppImage needs its header; a checksum must match.
         assert!(verify(&new, None, "appimage").is_ok());
+        std::fs::write(&new, b"\x7fELF\x02\x01\x01\x00\x00\x00\x00 plain program").unwrap();
+        assert!(verify(&new, None, "appimage").is_err());
         std::fs::write(&new, b"<html>").unwrap();
         assert!(verify(&new, None, "appimage").is_err());
         assert!(verify(&new, Some("00"), "other").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn headline_admits_unknown_versions() {
+        let p = Paint(false);
+        let text = report(&[row("A", Status::UpToDate), row("B", Status::Unknown), row("C", Status::Error)], false, &p);
+        assert!(text.starts_with("No updates found, but 1 check failed and 1 app has an unknown version"));
     }
 }

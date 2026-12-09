@@ -1,6 +1,6 @@
 //! Where new versions are published: GitHub releases, JSON manifests and RPM repositories.
 
-use crate::util::{clean, fetch, fetch_json, final_url, pipe, rpm_compare};
+use crate::util::{fetch, fetch_json, final_url, pipe, rpm_compare, strip_v};
 
 pub struct Asset {
     pub name: String,
@@ -16,11 +16,11 @@ pub struct Release {
 }
 
 /// Latest non-draft, non-prerelease GitHub release of "owner/repo", with its files.
-/// Uses the API; if its hourly limit is hit, reads the public release page instead
-/// (which lists the files but not their checksums).
+/// Uses the API; if it refuses (hourly limit, bad token), reads the public release page instead.
+/// Versions keep their tag's text apart from a leading `v`, so `exact = true` sees every change.
 pub fn github(repo: &str) -> Result<Release, String> {
     match github_api(repo) {
-        Err(e) if e.starts_with("GitHub's hourly limit") => github_page(repo).map_err(|p| format!("{e} ({p})")),
+        Err(e) if e.starts_with("GitHub's API") => github_page(repo).map_err(|p| format!("{e} ({p})")),
         r => r,
     }
 }
@@ -32,7 +32,7 @@ fn github_page(repo: &str) -> Result<Release, String> {
     let base = page.split("/releases/tag/").next().unwrap_or_default().to_string();
     let html = fetch(&format!("{base}/releases/expanded_assets/{raw_tag}"))?;
     let assets = page_assets(&String::from_utf8_lossy(&html), raw_tag);
-    Ok(Release { version: clean(&decode(raw_tag)), page, assets })
+    Ok(Release { version: strip_v(&decode(raw_tag)), page, assets })
 }
 
 /// Download links (and SHA-256 digests, when listed) on a release's "expanded_assets" page.
@@ -81,7 +81,7 @@ fn github_api(repo: &str) -> Result<Release, String> {
                 .collect()
         })
         .unwrap_or_default();
-    Ok(Release { version: clean(tag), page: v["html_url"].as_str().unwrap_or_default().to_string(), assets })
+    Ok(Release { version: strip_v(tag), page: v["html_url"].as_str().unwrap_or_default().to_string(), assets })
 }
 
 /// Latest release version and page of "owner/repo", for checks.
@@ -91,7 +91,7 @@ pub fn github_latest(repo: &str) -> Result<(String, String), String> {
     let none = || format!("{repo} has no published release on GitHub");
     match final_url(&format!("https://github.com/{repo}/releases/latest")) {
         Ok(page) => match raw_tag(&page) {
-            Some(tag) => Ok((clean(&decode(tag)), page.clone())),
+            Some(tag) => Ok((strip_v(&decode(tag)), page.clone())),
             // GitHub sends repos without a release to their /releases list.
             None if page.trim_end_matches('/').ends_with("/releases") => Err(none()),
             None => github_api(repo).map(|r| (r.version, r.page)),

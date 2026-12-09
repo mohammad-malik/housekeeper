@@ -497,7 +497,7 @@ fn appimage_one(path: &Path) -> Row {
         Some(v) => row.versions(&v, &latest, false),
         None => {
             let mut r = row;
-            r.latest = Some(latest.clone());
+            r.latest = Some(crate::util::clean(&latest));
             r.note = Some("couldn't read the installed version".into());
             r
         }
