@@ -112,7 +112,11 @@ pub fn collect(cfg: &Config, distrobox: bool) -> Vec<Row> {
             jobs.push(("Distrobox", s.spawn(system::distrobox)));
         }
         let pending = s.spawn(system::restart_pending);
-        for app in &cfg.app {
+        let ignored = |a: &&App| {
+            ignore.contains(&a.name.to_lowercase())
+                || a.installed_flatpak.as_ref().is_some_and(|id| ignore.contains(&id.to_lowercase()))
+        };
+        for app in cfg.app.iter().filter(|a| !ignored(a)) {
             let state = &state;
             jobs.push((app.name.as_str(), s.spawn(move || vec![app.check(state)])));
         }
@@ -128,6 +132,12 @@ pub fn collect(cfg: &Config, distrobox: bool) -> Vec<Row> {
         for r in rows.iter_mut().filter(|r| r.kind == "rpm" && r.status == Status::Update) {
             let n = "A system update is waiting for a restart. If you already ran the fix, restart first.";
             r.note = Some(r.note.take().map_or(n.to_string(), |old| format!("{old} {n}")));
+        }
+    }
+    if state_error.is_some() {
+        // `mark` can't help until the saved-versions file is fixed.
+        for r in rows.iter_mut().filter(|r| r.status == Status::Unknown) {
+            r.note = Some("installed version unknown, and the saved-versions file is damaged (see below).".into());
         }
     }
     rows.extend(state_error);
@@ -276,6 +286,9 @@ fn mark(cfg: &Config, name: &str, version: &str) -> Result<(), String> {
     if version.is_empty() {
         return Err("the version can't be empty".into());
     }
+    if !app.exact && !util::has_number(&version) {
+        return Err(format!("\"{version}\" has no number, so upcheck couldn't compare it. Use the version the app shows, e.g. 1.2.3."));
+    }
     let file = app.installed_appimage.as_deref().map(expand).filter(|p| p.is_file());
     config::save_state_version(&app.name, &version, file.as_deref())?;
     println!("Recorded {} as version {version}.", app.name);
@@ -301,9 +314,28 @@ fn get(cfg: &Config, name: &str) -> Result<(), String> {
             app.fix.as_deref().map(|f| format!(" To update: {f}")).unwrap_or_default()
         ));
     };
+    // One `get` per app at a time: the file swap and its record must belong together.
+    let cache = config::cache_dir();
+    std::fs::create_dir_all(&cache).map_err(|e| format!("{}: {e}", cache.display()))?;
+    clean_stale(&cache);
+    let safe: String = app.name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    let lock_path = cache.join(format!("get-{safe}.lock"));
+    let lock = std::fs::File::create(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    if lock.try_lock().is_err() {
+        println!("Another `upcheck get {}` is running; waiting for it...", config::shell_word(&app.name));
+        lock.lock().map_err(|e| format!("couldn't lock {}: {e}", lock_path.display()))?;
+    }
+
     // Fail before downloading if the result couldn't be recorded or found again.
-    config::load_state()?;
+    let state = config::load_state()?;
+    config::check_state_writable()?;
     let release = upstream::github(repo)?;
+    if let Some(Some(v)) = app.detected_version(&state) {
+        if util::compare(&v, &release.version) == Some(std::cmp::Ordering::Equal) {
+            println!("{} is already on {}. Nothing to do.", app.name, release.version);
+            return Ok(());
+        }
+    }
     let suffix_l = suffix.to_lowercase();
     let asset = release
         .assets
@@ -333,8 +365,12 @@ fn get(cfg: &Config, name: &str) -> Result<(), String> {
         _ => None,
     };
 
+    if let Some(t) = &target {
+        writable_dir(t.parent().ok_or("bad install path")?)?;
+    }
+
     // A folder per run, so two `get`s at once never share a file.
-    let work = config::cache_dir().join(format!("get-{}", std::process::id()));
+    let work = cache.join(format!("get-{}", std::process::id()));
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
     let result = get_into(app, &release.version, asset, file, kind, target.as_deref(), &work);
     let _ = std::fs::remove_dir_all(&work);
@@ -374,11 +410,20 @@ fn get_into(
             config::save_state_version(&app.name, version, None)?;
         }
         ("appimage", Some(target)) => {
-            if let Some(backup) = replace_file(&tmp, target)? {
-                println!("Old version kept at {}", backup.display());
+            let backup = replace_file(&tmp, target)?;
+            if let Err(e) = config::save_state_version(&app.name, version, Some(target)) {
+                // Without the record the new file would look like the old version: undo the swap.
+                let undo = match &backup {
+                    Some(b) => std::fs::rename(b, target),
+                    None => std::fs::remove_file(target),
+                };
+                let undone = if undo.is_ok() { "the old file is back in place" } else { "the new file was left in place" };
+                return Err(format!("couldn't record the new version ({e}); {undone}"));
+            }
+            if let Some(b) = backup {
+                println!("Old version kept at {}", b.display());
             }
             println!("Installed {}", target.display());
-            config::save_state_version(&app.name, version, Some(target))?;
         }
         _ => {
             let keep = config::cache_dir().join(file);
@@ -424,6 +469,26 @@ fn flatpak_scope(id: Option<&str>) -> &'static str {
     }
 }
 
+/// Can files be created in `dir`? Checked before a long download.
+fn writable_dir(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
+    let probe = dir.join(format!(".upcheck-probe-{}", std::process::id()));
+    std::fs::File::create(&probe).map_err(|e| format!("can't write to {}: {e}", dir.display()))?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
+/// Remove download folders left by `get` runs that were interrupted more than a day ago.
+fn clean_stale(cache: &Path) {
+    let day = std::time::Duration::from_secs(24 * 3600);
+    for entry in std::fs::read_dir(cache).into_iter().flatten().flatten() {
+        let old = entry.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > day);
+        if old && entry.file_name().to_string_lossy().starts_with("get-") && entry.path().is_dir() {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Put `new` at `target` without ever leaving `target` missing or half-written:
 /// copy next to it, make it executable, keep the old file as `.old`, then rename into place.
 /// Returns the backup's path, if there was an old file.
@@ -447,7 +512,10 @@ fn replace_file(new: &Path, target: &Path) -> Result<Option<PathBuf>, String> {
         // A hard link keeps the old file at `target` until the rename below replaces it.
         let _ = std::fs::remove_file(b);
         if std::fs::hard_link(target, b).is_err() {
-            std::fs::copy(target, b).map_err(|e| format!("couldn't back up {}: {e}", target.display()))?;
+            if let Err(e) = std::fs::copy(target, b) {
+                let _ = std::fs::remove_file(&staging);
+                return Err(format!("couldn't back up {}: {e}", target.display()));
+            }
         }
     }
     std::fs::rename(&staging, target).map_err(|e| {

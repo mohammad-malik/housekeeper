@@ -88,8 +88,9 @@ pub fn flatpak(claimed: &HashSet<String>, ignore: &HashSet<String>) -> Vec<Row> 
             rows.push(row);
         }
         // Runtimes, extensions and drivers (such as the GL driver that must match the host).
-        let mut runtimes: Vec<&str> = latest.keys().filter(|(id, _)| !apps.contains(id)).map(|(id, _)| *id).collect();
-        runtimes.sort_unstable();
+        let mut pending: Vec<(&str, &str)> = latest.keys().filter(|(id, _)| !apps.contains(id)).copied().collect();
+        pending.sort_unstable();
+        let mut runtimes: Vec<&str> = pending.iter().map(|(id, _)| *id).collect();
         runtimes.dedup();
         let mut row = Row::new(format!("Flatpak runtimes ({label})"), kind.clone());
         if runtimes.is_empty() {
@@ -99,7 +100,9 @@ pub fn flatpak(claimed: &HashSet<String>, ignore: &HashSet<String>) -> Vec<Row> 
             row.status = Status::Update;
             row.latest = Some(format!("{} updates", runtimes.len()));
             row.note = Some(list_some(&runtimes));
-            row.fix = Some(format!("flatpak update {scope} -y"));
+            // Only these refs, so apps (including ignored ones) aren't updated along the way.
+            let refs: Vec<String> = pending.iter().map(|(id, branch)| format!("{id}//{branch}")).collect();
+            row.fix = Some(format!("flatpak update {scope} -y {}", refs.join(" ")));
         }
         rows.push(row);
     }
@@ -187,13 +190,19 @@ pub fn rpm_ostree() -> Vec<Row> {
     vec![row]
 }
 
-/// The deployment the next boot will use, if it isn't the running one: a staged
-/// deployment, or a finalized one listed first (rpm-ostree lists the next boot first).
+/// A new deployment the next boot will use: a staged one, or a finalized one listed first
+/// (rpm-ostree lists the next boot first) that is newer than the running one. An older one
+/// listed first is a rollback, not an update.
 fn pending(deployments: &[serde_json::Value]) -> Option<serde_json::Value> {
+    let booted_time = deployments.iter().find(|d| d["booted"] == true).and_then(|d| d["timestamp"].as_u64());
     deployments
         .iter()
         .find(|d| d["staged"] == true)
-        .or_else(|| deployments.first().filter(|d| d["booted"] != true))
+        .or_else(|| {
+            deployments.first().filter(|d| {
+                d["booted"] != true && matches!((d["timestamp"].as_u64(), booted_time), (Some(t), Some(b)) if t > b)
+            })
+        })
         .cloned()
 }
 
@@ -538,10 +547,11 @@ mod tests {
 
     #[test]
     fn finds_pending_deployments() {
-        let d = |staged: bool, booted: bool| serde_json::json!({"staged": staged, "booted": booted});
-        assert!(pending(&[d(true, false), d(false, true)]).is_some());
-        assert!(pending(&[d(false, false), d(false, true)]).is_some()); // finalized, not staged
-        assert!(pending(&[d(false, true), d(false, false)]).is_none()); // second one is the rollback
+        let d = |staged: bool, booted: bool, t: u64| serde_json::json!({"staged": staged, "booted": booted, "timestamp": t});
+        assert!(pending(&[d(true, false, 2), d(false, true, 1)]).is_some());
+        assert!(pending(&[d(false, false, 2), d(false, true, 1)]).is_some()); // finalized, not staged
+        assert!(pending(&[d(false, true, 2), d(false, false, 1)]).is_none()); // second one is the rollback
+        assert!(pending(&[d(false, false, 1), d(false, true, 2)]).is_none()); // `rpm-ostree rollback` was run
     }
 
     #[test]

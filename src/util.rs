@@ -40,7 +40,9 @@ fn timed(secs: u32, prog: &str, args: &[&str]) -> Command {
     cmd.args(["-k", "5", &secs.to_string(), prog])
         .args(args)
         .env("LC_ALL", "C.UTF-8")
-        .env_remove("LANGUAGE");
+        .env_remove("LANGUAGE")
+        // `brew outdated` would otherwise run `brew update` first, changing Homebrew itself.
+        .env("HOMEBREW_NO_AUTO_UPDATE", "1");
     cmd
 }
 
@@ -179,20 +181,27 @@ pub fn sha256(path: &Path) -> Result<String, String> {
     out.split_whitespace().next().map(str::to_lowercase).ok_or_else(|| "sha256sum printed nothing".into())
 }
 
-/// Strip whitespace, a leading `v`, and a leading name such as "t3code-" or "release_"
-/// from a version string ("t3code-v0.1.15" -> "0.1.15").
+/// Strip whitespace and a leading `v` ("v1.2" -> "1.2"); nothing else.
+pub fn strip_v(v: &str) -> String {
+    let v = v.trim();
+    v.strip_prefix(['v', 'V']).filter(|r| r.starts_with(|c: char| c.is_ascii_digit())).unwrap_or(v).to_string()
+}
+
+/// `strip_v`, plus a leading name such as "release-" or "t3code-v" ("t3code-v0.1.15" -> "0.1.15").
+/// A prefix is only dropped when it holds no digits or a `v` follows it, so "git20240101-1"
+/// and "r35-1" keep their numbers.
 pub fn clean(v: &str) -> String {
     let v = v.trim();
-    let strip_v = |s: &str| -> Option<String> {
-        let rest = s.strip_prefix(['v', 'V']).unwrap_or(s);
-        rest.starts_with(|c: char| c.is_ascii_digit()).then(|| rest.to_string())
-    };
-    if let Some(r) = strip_v(v) {
-        return r;
+    if v.strip_prefix(['v', 'V']).unwrap_or(v).starts_with(|c: char| c.is_ascii_digit()) {
+        return strip_v(v);
     }
-    // "name-v1.2" / "name_1.2": the version starts after the last separator before a number.
     v.match_indices(['-', '_', '/'])
-        .find_map(|(i, _)| strip_v(&v[i + 1..]))
+        .find_map(|(i, _)| {
+            let (prefix, rest) = (&v[..i], &v[i + 1..]);
+            let v_next = rest.starts_with(['v', 'V']) && rest[1..].starts_with(|c: char| c.is_ascii_digit());
+            let plain = !has_number(prefix) && rest.starts_with(|c: char| c.is_ascii_digit());
+            (v_next || plain).then(|| strip_v(rest))
+        })
         .unwrap_or_else(|| v.to_string())
 }
 
@@ -421,6 +430,11 @@ mod tests {
         assert_eq!(clean("version"), "version");
         assert_eq!(clean("t3code-v0.1.15"), "0.1.15");
         assert_eq!(clean("release_2.0"), "2.0");
+        assert_eq!(clean("git20240101-1"), "git20240101-1");
+        assert_eq!(clean("r35-1"), "r35-1");
+        assert_eq!(clean("x86-64-v1.2.3"), "1.2.3");
+        assert_eq!(strip_v("beta-2.0"), "beta-2.0");
+        assert_eq!(compare("git20240101-1", "git20250101-1"), Some(Less));
         assert_eq!(clean("continuous"), "continuous");
         assert_eq!(clean("0.2026.12.02.08.21.stable_02"), "0.2026.12.02.08.21.stable_02");
         assert!(!has_number("continuous"));

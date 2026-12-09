@@ -53,7 +53,9 @@ fn page_assets(html: &str, raw_tag: &str) -> Vec<Asset> {
         // GitHub shows "Copy to clipboard digest for <name>" with value="sha256:<hex>".
         let sha256 = html
             .split_once(&format!("digest for {name}\""))
-            .and_then(|(_, rest)| rest.split_once("value=\"sha256:"))
+            // Only inside that file's own element.
+            .and_then(|(_, rest)| rest.split('>').next())
+            .and_then(|element| element.split_once("value=\"sha256:"))
             .and_then(|(_, rest)| rest.split('"').next())
             .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
             .map(str::to_lowercase);
@@ -86,13 +88,16 @@ fn github_api(repo: &str) -> Result<Release, String> {
 /// Follows the `releases/latest` redirect (also through repo renames), which GitHub's
 /// hourly API limit doesn't cover, and only asks the API if that gives no answer.
 pub fn github_latest(repo: &str) -> Result<(String, String), String> {
-    let page = final_url(&format!("https://github.com/{repo}/releases/latest"));
-    match page.as_deref().ok().and_then(raw_tag) {
-        Some(tag) => Ok((clean(&decode(tag)), page.clone().unwrap_or_default())),
-        None => github_api(repo).map(|r| (r.version, r.page)).map_err(|e| match page {
-            Ok(_) if e.contains("404") => format!("{repo} has no published release on GitHub"),
-            _ => e,
-        }),
+    let none = || format!("{repo} has no published release on GitHub");
+    match final_url(&format!("https://github.com/{repo}/releases/latest")) {
+        Ok(page) => match raw_tag(&page) {
+            Some(tag) => Ok((clean(&decode(tag)), page.clone())),
+            // GitHub sends repos without a release to their /releases list.
+            None if page.trim_end_matches('/').ends_with("/releases") => Err(none()),
+            None => github_api(repo).map(|r| (r.version, r.page)),
+        },
+        // The page didn't load (network, private repo): the API may still answer.
+        Err(_) => github_api(repo).map(|r| (r.version, r.page)).map_err(|e| if e.contains("404") { none() } else { e }),
     }
 }
 
@@ -249,6 +254,10 @@ mod tests {
         assert_eq!(assets[1].url, "https://github.com/O/R/releases/download/v1.1.3/App-x86_64.AppImage");
         assert_eq!(assets[1].sha256.as_deref(), Some("7d389d5ec95efcd280a59bb7bb93b2edf568ce08345f78c7862901f42ddb307b"));
         assert!(assets[0].sha256.is_none());
+        // A digest further down the page belongs to another file.
+        let html = r#"<a href="/o/r/releases/download/v1/A.AppImage"><clipboard-copy aria-label="Copy to clipboard digest for A.AppImage" value="sha512:x">
+<clipboard-copy aria-label="Copy to clipboard digest for B" value="sha256:7d389d5ec95efcd280a59bb7bb93b2edf568ce08345f78c7862901f42ddb307b">"#;
+        assert!(page_assets(html, "v1")[0].sha256.is_none());
     }
 
     #[test]

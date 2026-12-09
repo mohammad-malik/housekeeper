@@ -115,6 +115,15 @@ fn parse(text: &str) -> Result<Config, String> {
             Some(format!("{n}: add an installed_* key so upcheck can find it"))
         } else if app.asset.as_deref().is_some_and(|a| a.to_lowercase().ends_with(".appimage")) && app.installed_appimage.is_none() {
             Some(format!("{n}: an AppImage asset needs installed_appimage, the path `upcheck get` installs to"))
+        } else if app.asset.as_deref().is_some_and(|a| a.to_lowercase().ends_with(".flatpak")) && app.installed_flatpak.is_none() {
+            Some(format!("{n}: a .flatpak asset needs installed_flatpak, so upcheck can find it after `upcheck get`"))
+        } else if app.installed_version.as_deref().is_some_and(|v| v.trim().is_empty()) {
+            Some(format!("{n}: installed_version is empty"))
+        } else if [&app.installed_appimage, &app.installed_file]
+            .iter()
+            .any(|p| p.as_deref().is_some_and(|p| !p.starts_with('/') && !p.starts_with("~/")))
+        {
+            Some(format!("{n}: installed_appimage and installed_file need a full path (starting with / or ~/)"))
         } else {
             None
         };
@@ -156,6 +165,20 @@ fn read_state(path: &Path) -> Result<State, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::new()),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
+}
+
+/// Can the state file be written? Checked by `get` before it downloads anything.
+pub fn check_state_writable() -> Result<(), String> {
+    let path = state_path();
+    let dir = path.parent().ok_or("bad state path")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("installed.lock"))
+        .map(|_| ())
+        .map_err(|e| format!("can't write upcheck's saved versions in {}: {e}", dir.display()))
 }
 
 /// Remember `version` for `name`, tied to `file` when given. Locked and written atomically,
@@ -313,7 +336,12 @@ impl App {
             _ => None,
         });
         if let Some(e) = info.error {
-            return Found { kind: "appimage", version: fallback, error: Some(format!("couldn't read {}: {e}", path.display())), search: None };
+            let error = format!(
+                "couldn't read {}: {e}. If the file is fine, record its version with `upcheck mark {} <version>`.",
+                path.display(),
+                shell_word(&self.name)
+            );
+            return Found { kind: "appimage", version: fallback, error: Some(error), search: None };
         }
         if self.version_in.is_some() {
             return Found { kind: "appimage", version: fallback, search: Some(path), error: None };
@@ -371,6 +399,11 @@ impl App {
             return failed(e, version);
         }
         let mut row = Row::new(&self.name, kind);
+        if !has_source && found.is_none() {
+            row.status = Status::NotInstalled;
+            row.note = self.note.clone().or(Some("not found where sources.toml says, and no update source set".into()));
+            return row;
+        }
         if !has_source {
             row.status = Status::NoSource;
             row.note = self.note.clone().or(Some("no update source set in sources.toml".into()));
@@ -386,7 +419,12 @@ impl App {
             if let (Some(file), Some(inner)) = (&f.search, &self.version_in) {
                 match appimage::contains(file, inner, &clean(&latest)) {
                     Ok(true) => f.version = Some(latest.clone()),
-                    Ok(false) => f.version = Some("older build".into()),
+                    // Not the latest. A version from the file name or an old record is still worth
+                    // comparing (it may be newer than upstream); one equal to the latest is contradicted.
+                    Ok(false) => {
+                        let differs = |v: &String| crate::util::compare(v, &latest) != Some(std::cmp::Ordering::Equal);
+                        f.version = Some(f.version.take().filter(differs).unwrap_or_else(|| "older build".into()));
+                    }
                     Err(e) => return failed(format!("couldn't search {inner}: {e}"), f.version.clone()),
                 }
             }
@@ -411,8 +449,10 @@ impl App {
                 });
                 row
             }
-            Some(Found { version: Some(v), kind, .. }) => {
-                if kind == "rpm" && self.rpm_repo.is_some() {
+            Some(Found { version: Some(v), .. }) => {
+                // RPM repos publish version-release; compare by RPM's rules whatever the install kind
+                // (a missing release on one side is ignored).
+                if self.rpm_repo.is_some() {
                     let order = Some(crate::util::rpm_compare(&v, &latest));
                     row.versions_by(&v, &latest, self.exact, order)
                 } else {

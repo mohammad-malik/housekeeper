@@ -33,7 +33,18 @@ fn read(path: &Path, inner: &str) -> Result<Vec<u8>, String> {
 /// Does a file inside the AppImage contain `version` as a whole version string
 /// (so "0.31.0" doesn't match "10.31.0" or "0.31.01")? `Err` if the file can't be read.
 pub fn contains(path: &Path, inner: &str, version: &str) -> Result<bool, String> {
-    let data = read(path, inner)?;
+    let p = path.to_str().ok_or("path is not valid UTF-8")?;
+    if !have("7z") {
+        return Err("7z isn't installed, so upcheck can't look inside AppImages".into());
+    }
+    let listing = String::from_utf8_lossy(&run_bytes(60, "7z", &["l", "-slt", p])?).into_owned();
+    let files = entries(&listing);
+    let inner = inner.trim_start_matches('/');
+    if !files.iter().any(|e| e.path == inner) {
+        return Err(format!("{inner} not found in {}", path.display()));
+    }
+    // Follow symlinks (usr/bin/app -> ../lib/app/app) to the real file.
+    let data = read_following(path, &files, inner).ok_or_else(|| format!("couldn't read {inner} in {}", path.display()))?;
     Ok(contains_version(&data, version.as_bytes()))
 }
 
@@ -51,11 +62,18 @@ fn contains_version(data: &[u8], needle: &[u8]) -> bool {
         let before_ok = !(digit(before) || (before == Some(&b'.') && digit(i.checked_sub(2).map(|j| &data[j]))));
         let next = data.get(i + needle.len() + 1);
         // Not followed by more version: "0.31.0" must not match "0.31.0.2" or "0.31.0-beta.1".
-        let tail = data.get(i + needle.len() + 1..).unwrap_or_default();
-        let pre = ["alpha", "beta", "rc", "pre", "dev", "preview", "nightly", "canary"]
-            .iter()
-            .any(|w| tail.len() >= w.len() && tail[..w.len()].eq_ignore_ascii_case(w.as_bytes()));
-        let after_ok = !(digit(after) || (after == Some(&b'.') && digit(next)) || (matches!(after, Some(b'-' | b'~')) && pre));
+        // A pre-release word right after (attached or after - / ~): "2.0rc1", "2.0-beta.1".
+        let is_pre = |at: usize| {
+            let tail = data.get(at..).unwrap_or_default();
+            ["alpha", "beta", "rc", "pre", "dev", "preview", "nightly", "canary"]
+                .iter()
+                .any(|w| tail.len() >= w.len() && tail[..w.len()].eq_ignore_ascii_case(w.as_bytes()))
+        };
+        let end = i + needle.len();
+        let after_ok = !(digit(after)
+            || (after == Some(&b'.') && digit(next))
+            || is_pre(end)
+            || (matches!(after, Some(b'-' | b'~')) && is_pre(end + 1)));
         before_ok && after_ok
     })
 }
@@ -247,6 +265,7 @@ mod tests {
         assert!(!contains_version(b"1.0.31.0 ", b"0.31.0"));
         assert!(!contains_version(b"v2.0-beta.1 ", b"2.0"));
         assert!(!contains_version(b"v2.0~rc1 ", b"2.0"));
+        assert!(!contains_version(b"v2.0rc1 ", b"2.0"));
         assert!(contains_version(b"v2.0-x86_64", b"2.0"));
         assert!(!contains_version(b"v2.0-RC1", b"2.0"));
         assert!(contains_version(b"v2.0-1 ", b"2.0"));

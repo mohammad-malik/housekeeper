@@ -56,18 +56,19 @@ impl Row {
 
     /// Like `versions`, with the order worked out by the caller (e.g. RPM's rules).
     pub fn versions_by(mut self, installed: &str, latest: &str, exact: bool, order: Option<Ordering>) -> Row {
-        use crate::util::{clean, has_number};
+        use crate::util::{clean, has_number, strip_v};
         self.installed = Some(clean(installed));
         self.latest = Some(clean(latest));
         self.status = if exact {
-            if clean(installed) == clean(latest) { Status::UpToDate } else { Status::Update }
-        } else if clean(installed) == clean(latest) {
-            Status::UpToDate
+            // Build IDs: only a leading "v" is ignored, so "beta-2.0" and "stable-2.0" differ.
+            if strip_v(installed) == strip_v(latest) { Status::UpToDate } else { Status::Update }
         } else if !has_number(latest) {
-            // A tag like "continuous" can't be ordered; calling it an update would never go away.
+            // A tag like "continuous" can't be ordered, and the same text may hide a new build:
+            // never call it current or out of date.
             self.status = Status::Error;
             self.note = Some(format!(
-                "the latest version \"{}\" has no number, so it can't be compared. Set `exact = true` to flag any change.",
+                "the latest version \"{}\" has no number, so upcheck can't tell whether it changed. \
+                 If it is a build ID that changes with every release, set `exact = true`.",
                 latest.trim()
             ));
             return self;
@@ -147,5 +148,10 @@ mod tests {
         assert_eq!(Row::new("x", "y").versions("older build", "1.2", false).status, Status::Update);
         assert_eq!(Row::new("x", "y").versions("1.0", "continuous", false).status, Status::Error);
         assert_eq!(Row::new("x", "y").versions("continuous", "continuous", true).status, Status::UpToDate);
+        assert_eq!(Row::new("x", "y").versions("continuous", "continuous", false).status, Status::Error);
+        assert_eq!(Row::new("x", "y").versions("beta-2.0", "stable-2.0", true).status, Status::Update);
+        // The caller's order wins (RPM: dropping a "v" is a real change).
+        let r = Row::new("x", "y").versions_by("v1.0-1", "1.0-1", false, Some(Ordering::Less));
+        assert_eq!(r.status, Status::Update);
     }
 }
