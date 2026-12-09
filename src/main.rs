@@ -11,8 +11,8 @@ mod util;
 use config::{App, Config};
 use model::{Row, Status};
 use std::collections::HashSet;
-use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use util::expand;
 
 const HELP: &str = "\
@@ -29,8 +29,13 @@ USAGE
                           Record the installed version of an app upcheck can't read
   upcheck config          Show where the sources file is (created on first run)
 
+Put quotes around names with spaces: upcheck mark 'Demo VPN' 1.1.3
+
 Niche apps (no auto-update, installed from a file, custom website) go in
-sources.toml. Set GITHUB_TOKEN to lift GitHub's limit of 60 checks an hour.
+sources.toml. Set GITHUB_TOKEN to lift GitHub's limit of 60 API calls an hour
+(only `get` uses the API; checks read the public release page).
+
+Exit status: 0 when every check ran, 2 when some couldn't be checked, 1 on errors.
 ";
 
 struct Opts {
@@ -41,21 +46,24 @@ struct Opts {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let result = match args.first().map(String::as_str) {
+    let arity = |n: usize, usage: &str| -> Result<(), String> {
+        if args.len() == n { Ok(()) } else { Err(format!("usage: {usage}  (put quotes around names with spaces)")) }
+    };
+    let result: Result<i32, String> = match args.first().map(String::as_str) {
         Some("-h" | "--help" | "help") => {
             print!("{HELP}");
-            Ok(())
+            Ok(0)
         }
-        Some("get") => match args.get(1) {
-            Some(name) => config::load().and_then(|c| get(&c, name)),
-            None => Err("usage: upcheck get <name>".into()),
-        },
-        Some("mark") => match (args.get(1), args.get(2)) {
-            (Some(name), Some(v)) => config::save_state_version(name, v).map(|_| println!("Recorded {name} as version {v}.")),
-            _ => Err("usage: upcheck mark <name> <version>".into()),
-        },
-        Some("gui") => gui::run(),
-        Some("config") => config::load().map(|_| println!("{}", config::config_path().display())),
+        Some("get") => arity(2, "upcheck get <name>").and_then(|_| config::load()).and_then(|c| get(&c, &args[1])).map(|_| 0),
+        Some("mark") => arity(3, "upcheck mark <name> <version>")
+            .and_then(|_| config::load())
+            .and_then(|c| mark(&c, &args[1], &args[2]))
+            .map(|_| 0),
+        Some("gui") => arity(1, "upcheck gui").and_then(|_| gui::run()).map(|_| 0),
+        Some("config") => arity(1, "upcheck config").and_then(|_| config::load()).map(|_| {
+            println!("{}", config::config_path().display());
+            0
+        }),
         _ => {
             let unknown: Vec<&String> =
                 args.iter().filter(|a| !["--all", "-a", "--json", "--distrobox"].contains(&a.as_str())).collect();
@@ -68,9 +76,12 @@ fn main() {
             }
         }
     };
-    if let Err(e) = result {
-        eprintln!("upcheck: {e}");
-        std::process::exit(1);
+    match result {
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            eprintln!("upcheck: {e}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -83,31 +94,40 @@ pub fn collect(cfg: &Config, distrobox: bool) -> Vec<Row> {
         .filter_map(|a| a.installed_appimage.as_deref())
         .map(|p| expand(p).canonicalize().unwrap_or_else(|_| expand(p)))
         .collect();
-    let ignore: HashSet<String> = cfg.ignore.iter().map(|s| s.to_lowercase()).collect();
+    let ignore: HashSet<String> = cfg.ignore.iter().map(|s| s.trim().to_lowercase()).collect();
     let dirs: Vec<PathBuf> = cfg.appimage_dirs.iter().map(|d| expand(d)).collect();
-    let state = config::load_state();
+    let (state, state_error) = match config::load_state() {
+        Ok(s) => (s, None),
+        Err(e) => (config::State::new(), Some(Row::error("upcheck saved versions", "upcheck", e))),
+    };
 
     let mut rows: Vec<Row> = std::thread::scope(|s| {
         let mut jobs = vec![
-            s.spawn(|| system::flatpak(&claimed_flatpaks, &ignore)),
-            s.spawn(system::rpm_ostree),
-            s.spawn(system::brew),
-            s.spawn(|| system::appimages(&dirs, &claimed_files, &ignore)),
+            ("Flatpak", s.spawn(|| system::flatpak(&claimed_flatpaks, &ignore))),
+            ("System image", s.spawn(system::rpm_ostree)),
+            ("Homebrew", s.spawn(system::brew)),
+            ("AppImages", s.spawn(|| system::appimages(&dirs, &claimed_files, &ignore))),
         ];
         if distrobox {
-            jobs.push(s.spawn(system::distrobox));
+            jobs.push(("Distrobox", s.spawn(system::distrobox)));
         }
         for app in &cfg.app {
             let state = &state;
-            jobs.push(s.spawn(move || vec![app.check(state)]));
+            jobs.push((app.name.as_str(), s.spawn(move || vec![app.check(state)])));
         }
-        jobs.into_iter().flat_map(|j| j.join().unwrap_or_default()).collect()
+        // A crashed check shows up as an error instead of silently vanishing.
+        jobs.into_iter()
+            .flat_map(|(name, j)| j.join().unwrap_or_else(|_| vec![Row::error(name, "upcheck", "this check crashed")]))
+            .collect()
     });
+    rows.extend(state_error);
+    rows.retain(|r| !ignore.contains(&r.name.to_lowercase()));
     rows.sort_by(|a, b| a.status.cmp(&b.status).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     rows
 }
 
-fn check(cfg: &Config, opts: &Opts) {
+/// Print the report. Returns the exit code: 0 when every check ran, 2 when some couldn't.
+fn check(cfg: &Config, opts: &Opts) -> i32 {
     let tty = std::io::stderr().is_terminal() && !opts.json;
     if tty {
         eprint!("Checking Flatpak, system, Homebrew, AppImages and {} tracked apps...", cfg.app.len());
@@ -116,11 +136,16 @@ fn check(cfg: &Config, opts: &Opts) {
     if tty {
         eprint!("\r\x1b[2K");
     }
-    if opts.json {
-        println!("{}", serde_json::to_string_pretty(&rows).unwrap_or_default());
+    let text = if opts.json {
+        serde_json::to_string_pretty(&rows).unwrap_or_default() + "\n"
     } else {
-        print_report(&rows, opts.all);
-    }
+        let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+        report(&rows, opts.all, &Paint(color))
+    };
+    // A closed pipe (`upcheck | head`) is not worth a panic.
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(text.as_bytes()).and_then(|_| out.flush());
+    if rows.iter().any(|r| r.status == Status::Error) { 2 } else { 0 }
 }
 
 struct Paint(bool);
@@ -137,29 +162,33 @@ impl Paint {
     fn red(&self, s: &str) -> String { self.wrap("31", s) }
 }
 
-fn print_report(rows: &[Row], all: bool) {
-    let p = Paint(std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none());
+fn report(rows: &[Row], all: bool, p: &Paint) -> String {
+    let mut out: Vec<String> = vec![];
     let width = rows.iter().map(|r| r.name.chars().count()).max().unwrap_or(10).clamp(10, 30);
     let pick = |s: Status| rows.iter().filter(move |r| r.status == s).collect::<Vec<_>>();
-    let line = |r: &Row, versions: String| {
-        println!("  {:<width$}  {}  {}", r.name, versions, p.dim(&format!("({})", r.kind)));
+    let v = |s: &Option<String>| s.clone().unwrap_or_else(|| "?".into());
+    let line = |out: &mut Vec<String>, r: &Row, versions: String| {
+        out.push(format!("  {:<width$}  {}  {}", r.name, versions, p.dim(&format!("({})", r.kind))));
         if let Some(n) = &r.note {
-            println!("  {:<width$}  {}", "", p.dim(n));
+            out.push(format!("  {:<width$}  {}", "", p.dim(n)));
         }
         if let Some(f) = &r.fix {
-            println!("  {:<width$}  {} {}", "", p.cyan("→"), f);
+            out.push(format!("  {:<width$}  {} {}", "", p.cyan("→"), f));
         }
     };
-    let v = |s: &Option<String>| s.clone().unwrap_or_else(|| "?".into());
 
     let updates = pick(Status::Update);
-    if updates.is_empty() {
-        println!("{}", p.green(&p.bold("Everything is up to date.")));
-    } else {
-        println!("{}", p.yellow(&p.bold(&format!("Updates available ({})", updates.len()))));
+    let failed = pick(Status::Error).len();
+    if !updates.is_empty() {
+        out.push(p.yellow(&p.bold(&format!("Updates available ({})", updates.len()))));
         for r in &updates {
-            line(r, format!("{} → {}", v(&r.installed), p.bold(&v(&r.latest))));
+            line(&mut out, r, format!("{} → {}", v(&r.installed), p.bold(&v(&r.latest))));
         }
+    } else if failed > 0 {
+        let s = if failed == 1 { "" } else { "s" };
+        out.push(p.yellow(&p.bold(&format!("No updates found, but {failed} check{s} failed (see below)."))));
+    } else {
+        out.push(p.green(&p.bold("Everything is up to date.")));
     }
 
     let sections = [
@@ -173,34 +202,37 @@ fn print_report(rows: &[Row], all: bool) {
         if list.is_empty() {
             continue;
         }
-        println!("\n{}", p.bold(&format!("{title} ({})", list.len())));
+        out.push(format!("\n{}", p.bold(&format!("{title} ({})", list.len()))));
         for r in list {
-            let versions = match status {
-                Status::NotInstalled | Status::Unknown => format!("latest {}", v(&r.latest)),
-                Status::NoSource => v(&r.installed),
-                _ => String::new(),
-            };
-            if status == Status::Error {
-                println!("  {:<width$}  {}", r.name, p.red(r.note.as_deref().unwrap_or("")));
-            } else {
-                line(r, versions);
+            match status {
+                Status::Error => {
+                    let installed = r.installed.as_deref().map(|i| format!("{i}  ")).unwrap_or_default();
+                    out.push(format!("  {:<width$}  {installed}{}", r.name, p.red(r.note.as_deref().unwrap_or(""))));
+                }
+                Status::NotInstalled | Status::Unknown => line(&mut out, r, format!("latest {}", v(&r.latest))),
+                _ => line(&mut out, r, v(&r.installed)),
             }
         }
     }
 
     let ok = pick(Status::UpToDate);
     if !ok.is_empty() {
-        println!("\n{}", p.bold(&format!("Up to date ({})", ok.len())));
+        out.push(format!("\n{}", p.bold(&format!("Up to date ({})", ok.len()))));
         if all {
             for r in ok {
-                println!("  {:<width$}  {}  {}", r.name, r.installed.as_deref().unwrap_or("—"), p.dim(&format!("({})", r.kind)));
+                let installed = r.installed.as_deref().unwrap_or("—");
+                out.push(format!("  {:<width$}  {installed}  {}", r.name, p.dim(&format!("({})", r.kind))));
+                if let Some(n) = &r.note {
+                    out.push(format!("  {:<width$}  {}", "", p.dim(n)));
+                }
             }
         } else {
             let names: Vec<&str> = ok.iter().map(|r| r.name.as_str()).collect();
-            println!("  {}", p.dim(&wrap(&names.join(", "), 76).join("\n  ")));
-            println!("  {}", p.dim("Run `upcheck --all` to see versions."));
+            out.push(format!("  {}", p.dim(&wrap(&names.join(", "), 76).join("\n  "))));
+            out.push(format!("  {}", p.dim("Run `upcheck --all` to see versions.")));
         }
     }
+    out.join("\n") + "\n"
 }
 
 fn wrap(text: &str, max: usize) -> Vec<String> {
@@ -219,14 +251,39 @@ fn wrap(text: &str, max: usize) -> Vec<String> {
     lines
 }
 
+fn find_app<'a>(cfg: &'a Config, name: &str) -> Result<&'a App, String> {
+    let wanted = name.trim().to_lowercase();
+    cfg.app.iter().find(|a| a.name.to_lowercase() == wanted).ok_or_else(|| {
+        let names: Vec<&str> = cfg.app.iter().map(|a| a.name.as_str()).collect();
+        format!("no app called \"{name}\" in {}. Tracked apps: {}", config::config_path().display(), names.join(", "))
+    })
+}
+
+/// Record the installed version of a tracked app, tied to its AppImage file if it has one.
+fn mark(cfg: &Config, name: &str, version: &str) -> Result<(), String> {
+    let app = find_app(cfg, name)?;
+    let version = util::clean(version);
+    if version.is_empty() {
+        return Err("the version can't be empty".into());
+    }
+    let file = app.installed_appimage.as_deref().map(expand).filter(|p| p.is_file());
+    config::save_state_version(&app.name, &version, file.as_deref())?;
+    println!("Recorded {} as version {version}.", app.name);
+    // Say so when upcheck reads a different version itself, since that one wins.
+    let state = config::load_state()?;
+    match app.detected_version(&state) {
+        None => println!("Note: {} isn't installed where sources.toml says, so this has no effect yet.", app.name),
+        Some(Some(v)) if util::compare(&v, &version) != Some(std::cmp::Ordering::Equal) => println!(
+            "Note: upcheck reads version {v} from the app itself, and that takes priority over this record."
+        ),
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Download the newest release asset of a tracked app and install it.
 fn get(cfg: &Config, name: &str) -> Result<(), String> {
-    let wanted = name.to_lowercase();
-    let app: &App = cfg
-        .app
-        .iter()
-        .find(|a| a.name.to_lowercase() == wanted)
-        .ok_or_else(|| format!("no app called \"{name}\" in {}", config::config_path().display()))?;
+    let app = find_app(cfg, name)?;
     let (Some(repo), Some(suffix)) = (&app.github, &app.asset) else {
         return Err(format!(
             "{} has no `github` and `asset` in sources.toml, so upcheck can't download it.{}",
@@ -236,53 +293,173 @@ fn get(cfg: &Config, name: &str) -> Result<(), String> {
     };
     let release = upstream::github(repo)?;
     let suffix_l = suffix.to_lowercase();
-    let (file, url) = release
+    let asset = release
         .assets
         .iter()
-        .find(|(n, _)| n.to_lowercase().ends_with(&suffix_l))
+        .find(|a| a.name.to_lowercase().ends_with(&suffix_l))
         .ok_or_else(|| format!("release {} of {repo} has no file ending in \"{suffix}\"", release.version))?;
-
-    let cache = expand("~/.cache/upcheck");
-    std::fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
-    let tmp = cache.join(file);
-    println!("Downloading {} {} ({file})", app.name, release.version);
-    util::download_to(url, &tmp)?;
-
-    let lower = file.to_lowercase();
-    if lower.ends_with(".flatpak") {
-        println!("Installing with Flatpak...");
-        let tmp_s = tmp.to_string_lossy();
-        let ok = std::process::Command::new("flatpak")
-            .args(["install", "--user", "-y", "--reinstall", "--bundle", &tmp_s])
-            .status()
-            .map_err(|e| e.to_string())?
-            .success();
-        let _ = std::fs::remove_file(&tmp);
-        if !ok {
-            return Err("flatpak install failed".into());
-        }
+    let file = Path::new(&asset.name).file_name().ok_or("the release file has no name")?;
+    let lower = asset.name.to_lowercase();
+    let kind = if lower.ends_with(".flatpak") {
+        "flatpak"
     } else if lower.ends_with(".appimage") {
-        let target = match &app.installed_appimage {
-            Some(p) => expand(p),
-            None => expand(cfg.appimage_dirs.first().map(String::as_str).unwrap_or("~/Applications")).join(file),
-        };
-        if let Some(dir) = target.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        if target.exists() {
-            let backup = target.with_extension("AppImage.old");
-            std::fs::rename(&target, &backup).map_err(|e| format!("couldn't back up {}: {e}", target.display()))?;
-            println!("Old version kept at {}", backup.display());
-        }
-        std::fs::copy(&tmp, &target).map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_file(&tmp);
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
-        println!("Installed {}", target.display());
+        "appimage"
     } else {
-        println!("Saved to {}. Install it by hand.", tmp.display());
+        "other"
+    };
+
+    let cache = config::cache_dir();
+    std::fs::create_dir_all(&cache).map_err(|e| format!("{}: {e}", cache.display()))?;
+    let tmp = cache.join(file);
+    let part = cache.join(format!("{}.part", file.to_string_lossy()));
+    println!("Downloading {} {} ({})", app.name, release.version, asset.name);
+    let downloaded = util::download_to(&asset.url, &part).and_then(|_| verify(&part, asset.sha256.as_deref(), kind));
+    if let Err(e) = downloaded.and_then(|_| std::fs::rename(&part, &tmp).map_err(|e| e.to_string())) {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
     }
-    config::save_state_version(&app.name, &release.version)?;
+
+    match kind {
+        "flatpak" => {
+            let scope = flatpak_scope(app.installed_flatpak.as_deref());
+            println!("Installing with Flatpak ({})...", &scope[2..]);
+            let tmp_s = tmp.to_str().ok_or("cache path is not valid UTF-8")?;
+            let status = std::process::Command::new("flatpak")
+                .args(["install", scope, "-y", "--reinstall", "--bundle", tmp_s])
+                .status()
+                .map_err(|e| format!("could not start flatpak: {e}"));
+            let _ = std::fs::remove_file(&tmp);
+            if !status?.success() {
+                return Err("flatpak install failed".into());
+            }
+            config::save_state_version(&app.name, &release.version, None)?;
+        }
+        "appimage" => {
+            let target = match &app.installed_appimage {
+                Some(p) => expand(p),
+                None => expand(cfg.appimage_dirs.first().map(String::as_str).unwrap_or("~/Applications")).join(file),
+            };
+            let result = replace_file(&tmp, &target);
+            let _ = std::fs::remove_file(&tmp);
+            if let Some(backup) = result? {
+                println!("Old version kept at {}", backup.display());
+            }
+            println!("Installed {}", target.display());
+            config::save_state_version(&app.name, &release.version, Some(&target))?;
+        }
+        _ => {
+            println!("Saved to {}. upcheck can't install this kind of file; install it by hand.", tmp.display());
+            return Ok(());
+        }
+    }
     println!("{} is now {}.", app.name, release.version);
     Ok(())
+}
+
+/// Check a download: its SHA-256 when GitHub lists one, and that an AppImage is an ELF program.
+fn verify(path: &Path, sha256: Option<&str>, kind: &str) -> Result<(), String> {
+    let mut head = [0u8; 4];
+    let n = std::fs::File::open(path)
+        .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if n == 0 {
+        return Err("the download is empty".into());
+    }
+    if kind == "appimage" && head != *b"\x7fELF" {
+        return Err("the download is not an AppImage (no ELF header)".into());
+    }
+    if let Some(want) = sha256 {
+        let got = util::sha256(path)?;
+        if got != want {
+            return Err(format!("the download is damaged: SHA-256 is {got}, GitHub lists {want}"));
+        }
+    }
+    Ok(())
+}
+
+/// Install a Flatpak bundle where the app already is; for a new app, per user.
+fn flatpak_scope(id: Option<&str>) -> &'static str {
+    match id {
+        Some(id) if util::run(20, "flatpak", &["info", "--system", id]).is_ok()
+            && util::run(20, "flatpak", &["info", "--user", id]).is_err() =>
+        {
+            "--system"
+        }
+        _ => "--user",
+    }
+}
+
+/// Put `new` at `target` without ever leaving `target` missing or half-written:
+/// copy next to it, make it executable, keep the old file as `.old`, then rename into place.
+/// Returns the backup's path, if there was an old file.
+fn replace_file(new: &Path, target: &Path) -> Result<Option<PathBuf>, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = target.parent().ok_or("bad install path")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let name = target.file_name().ok_or("bad install path")?.to_string_lossy().into_owned();
+    let staging = dir.join(format!(".{name}.upcheck-new"));
+    let stage = || -> std::io::Result<()> {
+        std::fs::copy(new, &staging)?;
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::File::open(&staging)?.sync_all()
+    };
+    if let Err(e) = stage() {
+        let _ = std::fs::remove_file(&staging);
+        return Err(format!("couldn't write {}: {e}", staging.display()));
+    }
+    let backup = target.exists().then(|| dir.join(format!("{name}.old")));
+    if let Some(b) = &backup {
+        // A hard link keeps the old file at `target` until the rename below replaces it.
+        let _ = std::fs::remove_file(b);
+        if std::fs::hard_link(target, b).is_err() {
+            std::fs::copy(target, b).map_err(|e| format!("couldn't back up {}: {e}", target.display()))?;
+        }
+    }
+    std::fs::rename(&staging, target).map_err(|e| {
+        let _ = std::fs::remove_file(&staging);
+        format!("couldn't replace {}: {e}", target.display())
+    })?;
+    Ok(backup)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(name: &str, status: Status) -> Row {
+        let mut r = Row::new(name, "x");
+        r.status = status;
+        r
+    }
+
+    #[test]
+    fn headline_admits_failed_checks() {
+        let p = Paint(false);
+        let ok = report(&[row("A", Status::UpToDate)], false, &p);
+        assert!(ok.starts_with("Everything is up to date."));
+        let failed = report(&[row("A", Status::UpToDate), row("B", Status::Error)], false, &p);
+        assert!(failed.starts_with("No updates found, but 1 check failed"));
+        let update = report(&[row("A", Status::Update), row("B", Status::Error)], false, &p);
+        assert!(update.starts_with("Updates available (1)"));
+    }
+
+    #[test]
+    fn replaces_files_safely() {
+        let dir = std::env::temp_dir().join(format!("upcheck-replace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (new, target) = (dir.join("download"), dir.join("App-1.0.AppImage"));
+        std::fs::write(&new, b"\x7fELF new").unwrap();
+        assert_eq!(replace_file(&new, &target).unwrap(), None);
+        std::fs::write(&new, b"\x7fELF newer").unwrap();
+        let backup = replace_file(&new, &target).unwrap().unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"\x7fELF newer");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"\x7fELF new");
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o755);
+        assert!(verify(&new, None, "appimage").is_ok());
+        std::fs::write(&new, b"<html>").unwrap();
+        assert!(verify(&new, None, "appimage").is_err());
+        assert!(verify(&new, Some("00"), "other").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

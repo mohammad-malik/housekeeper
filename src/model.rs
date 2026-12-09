@@ -53,7 +53,7 @@ impl Row {
         self.installed = Some(crate::util::clean(installed));
         self.latest = Some(crate::util::clean(latest));
         self.status = if exact {
-            if installed.trim() == latest.trim() { Status::UpToDate } else { Status::Update }
+            if crate::util::clean(installed) == crate::util::clean(latest) { Status::UpToDate } else { Status::Update }
         } else {
             match crate::util::compare(installed, latest) {
                 Some(Ordering::Less) => Status::Update,
@@ -82,7 +82,7 @@ impl Row {
         if fix.starts_with("https://") || prose {
             return url.map(|u| Action::Open(u.to_string())).unwrap_or(Action::None);
         }
-        if fix.contains("sudo ") || fix.starts_with("ujust") || fix.starts_with("distrobox") {
+        if fix.contains("sudo ") || ["ujust", "distrobox", "rpm-ostree"].iter().any(|p| fix.starts_with(p)) {
             return Action::Terminal(fix.to_string());
         }
         Action::Run(fix.to_string())
@@ -114,10 +114,19 @@ mod tests {
         assert_eq!(with_fix("flatpak update --user -y a.b"), Action::Run("flatpak update --user -y a.b".into()));
         assert_eq!(with_fix("ujust update"), Action::Terminal("ujust update".into()));
         assert!(matches!(with_fix("sudo rpm-ostree update --install x"), Action::Terminal(_)));
+        assert_eq!(with_fix("rpm-ostree upgrade"), Action::Terminal("rpm-ostree upgrade".into()));
+        assert_eq!(with_fix("Restart the computer to finish installing 45.20261207."), Action::None);
         assert_eq!(
             with_fix("Re-run the Nightly installer: https://github.com/a/b"),
             Action::Open("https://github.com/a/b".into())
         );
         assert_eq!(with_fix("Open the app. If it doesn't, download: https://x.y/z."), Action::Open("https://x.y/z".into()));
+    }
+
+    #[test]
+    fn exact_ignores_v_prefix() {
+        assert_eq!(Row::new("x", "y").versions("v1.2", "1.2", true).status, Status::UpToDate);
+        assert_eq!(Row::new("x", "y").versions("1.2-abc", "1.2-abd", true).status, Status::Update);
+        assert_eq!(Row::new("x", "y").versions("older build", "1.2", false).status, Status::Update);
     }
 }

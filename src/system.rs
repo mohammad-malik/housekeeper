@@ -8,73 +8,108 @@ use crate::util::{have, run, run_raw};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// Every installed Flatpak app. Apps installed from a .flatpak file have a disabled
-/// remote with no URL, so Flatpak can't update them; those are reported unless the
-/// config tracks them (`claimed`).
+/// Every installed Flatpak app, plus one row per installation for runtimes.
+/// Apps whose remote is gone or disabled (installed from a .flatpak file) can't be
+/// updated by Flatpak; those are reported unless the config tracks them (`claimed`).
 pub fn flatpak(claimed: &HashSet<String>, ignore: &HashSet<String>) -> Vec<Row> {
     if !have("flatpak") {
         return vec![];
     }
     let mut rows = vec![];
     for scope in ["--user", "--system"] {
-        let list = match run(30, "flatpak", &["list", "--app", scope, "--columns=application,name,version,origin"]) {
+        let label = &scope[2..];
+        let kind = format!("flatpak {label}");
+        let fail = |e: String| Row::error(format!("Flatpak ({label})"), kind.clone(), e);
+        let list = match run(30, "flatpak", &["list", "--app", scope, "--columns=application,name,version,origin,branch"]) {
             Ok(s) => s,
             Err(e) => {
-                rows.push(Row::error(format!("Flatpak {}", &scope[2..]), "flatpak", e));
+                rows.push(fail(e));
                 continue;
             }
         };
         if list.trim().is_empty() {
             continue;
         }
-        // Remotes Flatpak can't pull from (sideloaded bundles).
-        let remotes = run(30, "flatpak", &["remotes", scope, "--show-disabled", "--columns=name,url,options"]).unwrap_or_default();
-        let dead: HashSet<&str> = remotes
-            .lines()
-            .map(|l| l.split('\t').collect::<Vec<_>>())
-            .filter(|c| c.len() >= 2 && (c[1].trim().is_empty() || c.get(2).is_some_and(|o| o.contains("disabled"))))
-            .map(|c| c[0])
-            .collect();
-        let updates = match run(90, "flatpak", &["remote-ls", "--updates", "--app", scope, "--columns=application,version"]) {
+        // Remotes Flatpak can pull from. Anything else (sideloaded bundles, deleted remotes) can't update.
+        let remotes = match run(30, "flatpak", &["remotes", scope, "--show-disabled", "--columns=name,url,options"]) {
             Ok(s) => s,
             Err(e) => {
-                rows.push(Row::error(format!("Flatpak {}", &scope[2..]), "flatpak", e));
+                rows.push(fail(e));
                 continue;
             }
         };
-        let latest: HashMap<&str, &str> = updates
+        let live: HashSet<&str> = remotes
             .lines()
-            .filter_map(|l| {
-                let mut c = l.split('\t');
-                Some((c.next()?.trim(), c.next().unwrap_or("").trim()))
-            })
+            .map(|l| l.split('\t').map(str::trim).collect::<Vec<_>>())
+            .filter(|c| c.len() >= 2 && !c[1].is_empty() && !c.get(2).is_some_and(|o| o.contains("disabled")))
+            .map(|c| c[0])
             .collect();
-        let kind = format!("flatpak {}", &scope[2..]);
+        // Apps and runtimes with updates, by (id, branch).
+        let updates = match run(120, "flatpak", &["remote-ls", "--updates", scope, "--columns=application,branch,version"]) {
+            Ok(s) => s,
+            Err(e) => {
+                rows.push(fail(e));
+                continue;
+            }
+        };
+        let mut latest: HashMap<(&str, &str), &str> = HashMap::new();
+        for l in updates.lines() {
+            let c: Vec<&str> = l.split('\t').map(str::trim).collect();
+            if let [id, branch, rest @ ..] = &c[..] {
+                if !id.is_empty() {
+                    latest.insert((*id, *branch), rest.first().copied().unwrap_or(""));
+                }
+            }
+        }
+        let mut apps: HashSet<&str> = HashSet::new();
         for line in list.lines() {
             let c: Vec<&str> = line.split('\t').map(str::trim).collect();
-            let [id, name, version, origin] = c[..] else { continue };
+            let [id, name, version, origin, branch] = c[..] else { continue };
+            apps.insert(id);
             if claimed.contains(id) || ignore.contains(&id.to_lowercase()) || ignore.contains(&name.to_lowercase()) {
                 continue;
             }
             let mut row = Row::new(name, kind.clone());
             row.installed = Some(version.to_string()).filter(|v| !v.is_empty());
-            if dead.contains(origin) {
+            if !live.contains(origin) {
                 row.status = Status::NoSource;
                 row.note = Some(format!(
-                    "{id} was installed from a .flatpak file, so nothing updates it. Add it to sources.toml."
+                    "{id} came from a .flatpak file or a removed remote ({origin}), so nothing updates it. Add it to sources.toml."
                 ));
-            } else if let Some(new) = latest.get(id) {
+            } else if let Some(new) = latest.get(&(id, branch)) {
                 row.status = Status::Update;
                 row.latest = Some(if new.is_empty() { "newer build".into() } else { new.to_string() });
-                row.fix = Some(format!("flatpak update {scope} -y {id}"));
+                row.fix = Some(format!("flatpak update {scope} -y {id}//{branch}"));
             } else {
                 row.status = Status::UpToDate;
                 row.latest = row.installed.clone();
             }
             rows.push(row);
         }
+        // Runtimes, extensions and drivers (such as the GL driver that must match the host).
+        let mut runtimes: Vec<&str> = latest.keys().filter(|(id, _)| !apps.contains(id)).map(|(id, _)| *id).collect();
+        runtimes.sort_unstable();
+        runtimes.dedup();
+        let mut row = Row::new(format!("Flatpak runtimes ({label})"), kind.clone());
+        if runtimes.is_empty() {
+            row.status = Status::UpToDate;
+            row.installed = Some("all current".into());
+        } else {
+            row.status = Status::Update;
+            row.latest = Some(format!("{} updates", runtimes.len()));
+            row.note = Some(list_some(&runtimes));
+            row.fix = Some(format!("flatpak update {scope} -y"));
+        }
+        rows.push(row);
     }
     rows
+}
+
+/// "a, b, c and 4 more".
+fn list_some<S: AsRef<str>>(items: &[S]) -> String {
+    let shown: Vec<&str> = items.iter().take(8).map(AsRef::as_ref).collect();
+    let more = if items.len() > 8 { format!(" and {} more", items.len() - 8) } else { String::new() };
+    format!("{}{more}", shown.join(", "))
 }
 
 /// The booted rpm-ostree / bootc system image (Bazzite, Silverblue, Kinoite...).
@@ -89,22 +124,33 @@ pub fn rpm_ostree() -> Vec<Row> {
         .map(|n| n.trim_matches('"').to_string())
         .unwrap_or_else(|| "System".into());
     let name = format!("{os_name} system image");
-    let deployment = run(30, "rpm-ostree", &["status", "--json"])
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v["deployments"].as_array()?.iter().find(|d| d["booted"] == true).cloned())
-        .unwrap_or_default();
-    let booted = deployment["version"].as_str().map(str::to_string);
+    let status = match run(30, "rpm-ostree", &["status", "--json"])
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).map_err(|e| format!("rpm-ostree status: {e}")))
+    {
+        Ok(v) => v,
+        Err(e) => return vec![Row::error(name, "system", e)],
+    };
+    let deployments = status["deployments"].as_array().cloned().unwrap_or_default();
+    let find = |key: &str| deployments.iter().find(|d| d[key] == true).cloned();
+    let Some(booted) = find("booted") else {
+        return vec![Row::error(name, "system", "rpm-ostree reports no booted deployment")];
+    };
+    let staged = find("staged");
+    let version = |d: &serde_json::Value| d["version"].as_str().map(str::to_string);
     let fix = if have("ujust") { "ujust update" } else { "rpm-ostree upgrade" };
 
     // Image-based systems (Bazzite, Bluefin...): `rpm-ostree upgrade --check` misses new
     // images, so ask the registry directly and compare digests.
-    if let (Some(reference), Some(digest)) = (
-        deployment["container-image-reference"].as_str(),
-        deployment["container-image-reference-digest"].as_str(),
-    ) {
+    if let (Some(reference), Some(digest)) =
+        (booted["container-image-reference"].as_str(), booted["container-image-reference-digest"].as_str())
+    {
         if let (Some(image), true) = (reference.split_once("docker://").map(|(_, r)| r), have("skopeo")) {
-            return vec![image_check(name, image, digest, booted, fix)];
+            let staged = staged.as_ref().and_then(|s| {
+                let d = s["container-image-reference-digest"].as_str()?.to_string();
+                Some(Image { digest: d, version: version(s) })
+            });
+            let booted = Image { digest: digest.to_string(), version: version(&booted) };
+            return vec![image_check(name, image, &booted, staged.as_ref(), fix)];
         }
     }
 
@@ -114,11 +160,16 @@ pub fn rpm_ostree() -> Vec<Row> {
     };
     let text = String::from_utf8_lossy(&out.stdout);
     let mut row = Row::new(name, "system");
-    row.installed = booted.clone();
+    row.installed = version(&booted);
     // rpm-ostree exits 77 when there is nothing new.
     if out.status.code() == Some(77) || text.contains("No updates available") {
         row.status = Status::UpToDate;
-        row.latest = booted;
+        row.latest = row.installed.clone();
+        if let Some(s) = &staged {
+            row.status = Status::Update;
+            row.latest = version(s).or(Some("staged update".into()));
+            row.fix = Some(restart_text(row.latest.as_deref()));
+        }
     } else if out.status.success() {
         row.status = Status::Update;
         row.latest = text
@@ -134,29 +185,61 @@ pub fn rpm_ostree() -> Vec<Row> {
     vec![row]
 }
 
-fn image_check(name: String, image: &str, digest: &str, booted: Option<String>, fix: &str) -> Row {
+struct Image {
+    digest: String,
+    version: Option<String>,
+}
+
+/// Prose, so the GUI shows no button: a restart is the user's call.
+fn restart_text(version: Option<&str>) -> String {
+    match version {
+        Some(v) => format!("Restart the computer to finish installing {v}. It is already downloaded."),
+        None => "Restart the computer to finish installing the update. It is already downloaded.".into(),
+    }
+}
+
+fn image_check(name: String, image: &str, booted: &Image, staged: Option<&Image>, fix: &str) -> Row {
     let url = format!("docker://{image}");
     let json = match run(90, "skopeo", &["inspect", "--no-tags", &url]) {
         Ok(s) => s,
         Err(e) => return Row::error(name, "system", e),
     };
-    let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
-    let remote_digest = v["Digest"].as_str().unwrap_or_default();
+    let v: serde_json::Value = match serde_json::from_str(&json) {
+        Ok(v) => v,
+        Err(e) => return Row::error(name, "system", format!("skopeo printed bad JSON: {e}")),
+    };
+    let Some(remote_digest) = v["Digest"].as_str().filter(|d| !d.is_empty()) else {
+        return Row::error(name, "system", format!("the registry gave no digest for {image}"));
+    };
     let remote_version = v["Labels"]["org.opencontainers.image.version"].as_str().map(str::to_string);
     let mut row = Row::new(name, "system");
-    row.installed = booted;
-    row.latest = remote_version.or_else(|| Some("newer image".into()));
-    if remote_digest.is_empty() || remote_digest == digest {
+    row.installed = booted.version.clone();
+    image_status(&mut row, remote_digest, remote_version, booted, staged, fix);
+    row
+}
+
+fn image_status(row: &mut Row, remote: &str, remote_version: Option<String>, booted: &Image, staged: Option<&Image>, fix: &str) {
+    if remote == booted.digest {
         row.status = Status::UpToDate;
         row.latest = row.installed.clone();
-    } else {
-        row.status = Status::Update;
-        row.fix = Some(fix.into());
-        if row.latest == row.installed {
-            row.note = Some("same version number, newer build".into());
+        if staged.is_some_and(|s| s.digest != booted.digest) {
+            row.note = Some("A different image is staged for the next restart.".into());
         }
+        return;
     }
-    row
+    row.status = Status::Update;
+    if let Some(s) = staged.filter(|s| s.digest == remote) {
+        row.latest = s.version.clone().or(remote_version).or(Some("newer image".into()));
+        row.fix = Some(restart_text(row.latest.as_deref()));
+        return;
+    }
+    row.latest = remote_version.or_else(|| Some("newer image".into()));
+    row.fix = Some(fix.into());
+    if staged.is_some() {
+        row.note = Some("The update waiting for a restart is already out of date.".into());
+    } else if row.latest == row.installed {
+        row.note = Some("same version number, newer build".into());
+    }
 }
 
 fn brew_path() -> Option<String> {
@@ -164,7 +247,7 @@ fn brew_path() -> Option<String> {
         return Some("brew".into());
     }
     let p = "/home/linuxbrew/.linuxbrew/bin/brew";
-    Path::new(p).exists().then(|| p.to_string())
+    Path::new(p).is_file().then(|| p.to_string())
 }
 
 /// Outdated Homebrew formulae and casks.
@@ -176,22 +259,26 @@ pub fn brew() -> Vec<Row> {
     };
     let v: serde_json::Value = match serde_json::from_str(&json) {
         Ok(v) => v,
-        Err(e) => return vec![Row::error("Homebrew", "brew", e.to_string())],
+        Err(e) => return vec![Row::error("Homebrew", "brew", format!("brew printed bad JSON: {e}"))],
     };
     let mut rows = vec![];
     for (key, kind, flag) in [("formulae", "brew", ""), ("casks", "brew cask", "--cask ")] {
         for item in v[key].as_array().into_iter().flatten() {
-            let name = item["name"].as_str().unwrap_or("?");
+            let Some(name) = item["name"].as_str() else { continue };
             let installed = match &item["installed_versions"] {
-                serde_json::Value::Array(a) => a.last().and_then(|x| x.as_str()).unwrap_or("?").to_string(),
-                serde_json::Value::String(s) => s.clone(),
-                _ => "?".into(),
+                serde_json::Value::Array(a) => a.last().and_then(|x| x.as_str()).map(str::to_string),
+                serde_json::Value::String(s) => Some(s.clone()),
+                _ => None,
             };
-            let latest = item["current_version"].as_str().unwrap_or("newer");
-            let mut row = Row::new(name, kind).fix(format!("brew upgrade {flag}{name}"));
-            row.installed = Some(installed);
-            row.latest = Some(latest.to_string());
+            let mut row = Row::new(name, kind);
+            row.installed = installed;
+            row.latest = Some(item["current_version"].as_str().unwrap_or("newer").to_string());
             row.status = Status::Update;
+            if item["pinned"] == true {
+                row.note = Some(format!("pinned: run `{brew} unpin {name}` to allow the update"));
+            } else {
+                row.fix = Some(format!("{brew} upgrade {flag}{name}"));
+            }
             rows.push(row);
         }
     }
@@ -219,50 +306,78 @@ pub fn distrobox() -> Vec<Row> {
         .filter_map(|l| l.split('|').nth(1).map(|n| n.trim().to_string()))
         .filter(|n| !n.is_empty())
         .collect();
-    let script = "if command -v dnf >/dev/null; then dnf -q check-update --refresh; \
-                  elif command -v apt >/dev/null; then apt list --upgradable 2>/dev/null; \
-                  elif command -v pacman >/dev/null; then pacman -Qu; fi";
     std::thread::scope(|s| {
-        let handles: Vec<_> = boxes
-            .iter()
-            .map(|b| s.spawn(move || distrobox_one(b, script)))
-            .collect();
-        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        let handles: Vec<_> = boxes.iter().map(|b| (b, s.spawn(move || distrobox_one(b)))).collect();
+        handles
+            .into_iter()
+            .map(|(b, h)| h.join().unwrap_or_else(|_| Row::error(format!("{b} (container)"), "distrobox", "check crashed")))
+            .collect()
     })
 }
 
-fn distrobox_one(name: &str, script: &str) -> Row {
+/// Prints a marker naming the package manager, so start-up chatter before it is ignored.
+const BOX_SCRIPT: &str = "\
+if command -v dnf >/dev/null 2>&1; then echo '@@upcheck dnf'; dnf -q check-update --refresh; s=$?; [ $s -eq 100 ] && s=0; exit $s; \
+elif command -v apt >/dev/null 2>&1; then echo '@@upcheck apt'; apt list --upgradable 2>/dev/null; \
+elif command -v pacman >/dev/null 2>&1; then echo '@@upcheck pacman'; pacman -Qu; s=$?; [ $s -eq 1 ] && s=0; exit $s; \
+else echo '@@upcheck none'; fi";
+
+fn distrobox_one(name: &str) -> Row {
     let kind = "distrobox";
     let label = format!("{name} (container)");
-    let out = match run_raw(600, "distrobox", &["enter", name, "--", "sh", "-c", script]) {
+    let out = match run_raw(600, "distrobox", &["enter", name, "--", "sh", "-c", BOX_SCRIPT]) {
         Ok(o) => o,
         Err(e) => return Row::error(label, kind, e),
     };
     let text = String::from_utf8_lossy(&out.stdout);
-    // dnf: "name.arch  version  repo"; apt: "name/suite version arch [...]"; pacman: "name old -> new"
-    let pkgs: Vec<String> = text
-        .lines()
-        .filter(|l| l.split_whitespace().count() >= 3 && !l.starts_with(' ') && !l.contains("Listing") && !l.starts_with("Obsoleting"))
-        .filter_map(|l| l.split_whitespace().next())
-        .map(|p| p.split(['/']).next().unwrap_or(p))
-        .map(|p| p.rsplit_once('.').map(|(n, _)| n).unwrap_or(p).to_string())
-        .collect();
+    let pkgs = match box_packages(&text) {
+        Ok(p) => p,
+        Err(e) => return Row::error(label, kind, e),
+    };
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Row::error(label, kind, err.trim().lines().last().unwrap_or("check failed").to_string());
+    }
     let mut row = Row::new(label, kind);
     if pkgs.is_empty() {
-        if !(out.status.success() || out.status.code() == Some(100)) {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Row::error(row.name, kind, err.trim().lines().last().unwrap_or("check failed").to_string());
-        }
         row.status = Status::UpToDate;
     } else {
         row.status = Status::Update;
         row.latest = Some(format!("{} package updates", pkgs.len()));
-        let shown: Vec<&str> = pkgs.iter().take(8).map(String::as_str).collect();
-        let more = if pkgs.len() > 8 { format!(" and {} more", pkgs.len() - 8) } else { String::new() };
-        row.note = Some(format!("{}{more}", shown.join(", ")));
+        row.note = Some(list_some(&pkgs));
         row.fix = Some(format!("distrobox upgrade {name}"));
     }
     row
+}
+
+/// Package names from the script's output, by package manager.
+fn box_packages(text: &str) -> Result<Vec<String>, String> {
+    let mut lines = text.lines().skip_while(|l| !l.starts_with("@@upcheck "));
+    let manager = lines.next().and_then(|l| l.strip_prefix("@@upcheck ")).ok_or("container gave no answer")?.trim();
+    let mut pkgs: Vec<String> = vec![];
+    for line in lines {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        let name = match manager {
+            // "name.arch  version  repo"; an "Obsoleting packages" section follows.
+            "dnf" if line.starts_with("Obsoleting") => break,
+            "dnf" if cols.len() >= 3 && !line.starts_with(' ') => cols[0].rsplit_once('.').map(|(n, _)| n),
+            // "name/suite version arch [upgradable from: ...]"
+            "apt" if cols.len() >= 3 && cols[0].contains('/') => cols[0].split('/').next(),
+            // "name old -> new"
+            "pacman" if cols.len() >= 4 && cols[2] == "->" => Some(cols[0]),
+            "none" => return Err("no dnf, apt or pacman in this container".into()),
+            _ => None,
+        };
+        if let Some(n) = name.filter(|n| !n.is_empty()) {
+            pkgs.push(n.to_string());
+        }
+    }
+    if manager == "none" {
+        return Err("no dnf, apt or pacman in this container".into());
+    }
+    pkgs.sort();
+    pkgs.dedup();
+    Ok(pkgs)
 }
 
 /// AppImages in the scanned folders that the config doesn't already track.
@@ -273,14 +388,22 @@ pub fn appimages(dirs: &[PathBuf], claimed: &HashSet<PathBuf>, ignore: &HashSet<
         .flatten()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("appimage")))
+        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("appimage")))
         .filter(|p| !claimed.contains(&p.canonicalize().unwrap_or_else(|_| p.clone())))
         .collect();
+    if files.is_empty() {
+        return vec![];
+    }
+    if !have("7z") {
+        return vec![Row::error("AppImages", "appimage", "7z isn't installed, so upcheck can't look inside AppImages")];
+    }
     std::thread::scope(|s| {
-        let handles: Vec<_> = files.iter().map(|f| s.spawn(move || appimage_one(f))).collect();
+        let handles: Vec<_> = files.iter().map(|f| (f, s.spawn(move || appimage_one(f)))).collect();
         handles
             .into_iter()
-            .filter_map(|h| h.join().ok())
+            .map(|(f, h)| {
+                h.join().unwrap_or_else(|_| Row::error(f.display().to_string(), "appimage", "check crashed"))
+            })
             .filter(|r| !ignore.contains(&r.name.to_lowercase()))
             .collect()
     })
@@ -289,8 +412,16 @@ pub fn appimages(dirs: &[PathBuf], claimed: &HashSet<PathBuf>, ignore: &HashSet<
 fn appimage_one(path: &Path) -> Row {
     let info = appimage::inspect(path);
     let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let name = info.name.clone().unwrap_or_else(|| file.trim_end_matches(".AppImage").to_string());
+    let name = info.name.clone().unwrap_or_else(|| {
+        let stem = file.len().checked_sub(".appimage".len()).map(|n| &file[..n]).unwrap_or(&file);
+        stem.to_string()
+    });
     let kind = if info.self_updates { "appimage, may self-update" } else { "appimage" };
+    if let Some(e) = &info.error {
+        let mut row = Row::error(name, kind, format!("couldn't read {}: {e}", path.display()));
+        row.installed = info.version;
+        return row;
+    }
     let Some(repo) = info.github else {
         let mut row = Row::new(name, kind).note(format!(
             "{} has no update info inside. Add it to sources.toml with its GitHub repo or website.",
@@ -300,24 +431,77 @@ fn appimage_one(path: &Path) -> Row {
         row.status = Status::NoSource;
         return row;
     };
-    let release = match upstream::github(&repo) {
+    let (latest, page) = match upstream::github_latest(&repo) {
         Ok(r) => r,
-        Err(e) => return Row::error(name, kind, e),
+        Err(e) => {
+            let mut row = Row::error(name, kind, e);
+            row.installed = info.version;
+            return row;
+        }
     };
     let row = Row::new(name, kind);
     let row = match info.version {
-        Some(v) => row.versions(&v, &release.version, false),
+        Some(v) => row.versions(&v, &latest, false),
         None => {
             let mut r = row;
-            r.latest = Some(release.version.clone());
+            r.latest = Some(latest.clone());
             r.note = Some("couldn't read the installed version".into());
             r
         }
     };
     if row.status == Status::Update {
         let hint = if info.self_updates { "Open the app to let it update itself. If it doesn't, download: " } else { "Download: " };
-        row.fix(format!("{hint}{}", release.page))
+        row.fix(format!("{hint}{page}"))
     } else {
         row
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn img(d: &str, v: &str) -> Image {
+        Image { digest: d.into(), version: Some(v.into()) }
+    }
+
+    fn status(remote: &str, staged: Option<&Image>) -> Row {
+        let booted = img("sha256:old", "45.20261205");
+        let mut row = Row::new("Bazzite system image", "system");
+        row.installed = booted.version.clone();
+        image_status(&mut row, remote, Some("45.20261207".into()), &booted, staged, "ujust update");
+        row
+    }
+
+    #[test]
+    fn staged_image_asks_for_a_restart() {
+        let staged = img("sha256:new", "45.20261207");
+        let row = status("sha256:new", Some(&staged));
+        assert_eq!(row.status, Status::Update);
+        assert_eq!(row.latest.as_deref(), Some("45.20261207"));
+        assert!(row.fix.as_deref().unwrap().starts_with("Restart the computer"));
+        assert_eq!(row.action(), crate::model::Action::None);
+
+        let row = status("sha256:newer", Some(&staged));
+        assert_eq!(row.fix.as_deref(), Some("ujust update"));
+
+        let row = status("sha256:old", None);
+        assert_eq!(row.status, Status::UpToDate);
+
+        let row = status("sha256:new", None);
+        assert_eq!(row.fix.as_deref(), Some("ujust update"));
+    }
+
+    #[test]
+    fn parses_container_updates() {
+        let dnf = "Starting container...\n@@upcheck dnf\n\nvim-enhanced.x86_64   2:9.1-1.fc45   updates\npython3.12.x86_64  3.12.8-1  updates\nObsoleting packages\nold.x86_64 1 updates\n";
+        assert_eq!(box_packages(dnf).unwrap(), vec!["python3.12", "vim-enhanced"]);
+        let apt = "@@upcheck apt\nListing...\nlibc6/stable 2.36-9 amd64 [upgradable from: 2.36-8]\n";
+        assert_eq!(box_packages(apt).unwrap(), vec!["libc6"]);
+        let pacman = "@@upcheck pacman\nlinux 6.1-1 -> 6.2-1\npython3.12 1 -> 2\n";
+        assert_eq!(box_packages(pacman).unwrap(), vec!["linux", "python3.12"]);
+        assert!(box_packages("@@upcheck dnf\n").unwrap().is_empty());
+        assert!(box_packages("@@upcheck none\n").is_err());
+        assert!(box_packages("Error: container failed\n").is_err());
     }
 }

@@ -1,60 +1,171 @@
 //! Read an AppImage's name, version and update source without running it.
 //! An AppImage is an ELF stub plus a squashfs image, which `7z` can list and read.
 
-use crate::util::run_bytes;
+use crate::util::{have, run_bytes};
 use std::path::Path;
 
 #[derive(Default, Debug)]
 pub struct Info {
     pub name: Option<String>,
     pub version: Option<String>,
+    /// The version came only from the file name, which a replaced file may not update.
+    pub version_from_name: bool,
     /// "owner/repo" from electron-builder's app-update.yml.
     pub github: Option<String>,
     /// The app ships electron-updater, so it updates itself.
     pub self_updates: bool,
+    /// Why the AppImage couldn't be read, if it couldn't.
+    pub error: Option<String>,
 }
 
-fn read(path: &Path, inner: &str) -> Option<Vec<u8>> {
-    let p = path.to_str()?;
-    run_bytes(60, "7z", &["e", "-so", p, inner]).ok().filter(|b| !b.is_empty())
+fn read(path: &Path, inner: &str) -> Result<Vec<u8>, String> {
+    if !have("7z") {
+        return Err("7z isn't installed, so upcheck can't look inside AppImages".into());
+    }
+    let p = path.to_str().ok_or("path is not valid UTF-8")?;
+    let data = run_bytes(60, "7z", &["e", "-so", p, inner])?;
+    if data.is_empty() {
+        return Err(format!("{inner} not found in {}", path.display()));
+    }
+    Ok(data)
 }
 
-/// Does a file inside the AppImage contain `needle`?
-pub fn contains(path: &Path, inner: &str, needle: &[u8]) -> bool {
-    !needle.is_empty() && read(path, inner).is_some_and(|data| data.windows(needle.len()).any(|w| w == needle))
+/// Does a file inside the AppImage contain `version` as a whole version string
+/// (so "0.31.0" doesn't match "10.31.0" or "0.31.01")? `Err` if the file can't be read.
+pub fn contains(path: &Path, inner: &str, version: &str) -> Result<bool, String> {
+    let data = read(path, inner)?;
+    Ok(contains_version(&data, version.as_bytes()))
+}
+
+fn contains_version(data: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > data.len() {
+        return false;
+    }
+    let digit = |b: Option<&u8>| b.is_some_and(u8::is_ascii_digit);
+    (0..=data.len() - needle.len()).any(|i| {
+        if &data[i..i + needle.len()] != needle {
+            return false;
+        }
+        let before = i.checked_sub(1).map(|j| &data[j]);
+        let after = data.get(i + needle.len());
+        let before_ok = !(digit(before) || (before == Some(&b'.') && digit(i.checked_sub(2).map(|j| &data[j]))));
+        let after_ok = !(digit(after) || (after == Some(&b'.') && digit(data.get(i + needle.len() + 1))));
+        before_ok && after_ok
+    })
+}
+
+/// One entry of `7z l -slt`.
+struct Entry<'a> {
+    path: &'a str,
+    symlink: bool,
+}
+
+fn entries(listing: &str) -> Vec<Entry<'_>> {
+    let mut out: Vec<Entry> = vec![];
+    for line in listing.lines() {
+        if let Some(p) = line.strip_prefix("Path = ") {
+            out.push(Entry { path: p, symlink: false });
+        } else if let (Some(mode), Some(last)) = (line.strip_prefix("Mode = "), out.last_mut()) {
+            last.symlink = mode.starts_with('l');
+        }
+    }
+    out
+}
+
+/// Read a file inside the image, following symlinks (squashfs stores a link's target as its content).
+fn read_following(path: &Path, files: &[Entry], inner: &str) -> Option<Vec<u8>> {
+    let mut name = inner.to_string();
+    for _ in 0..4 {
+        let entry = files.iter().find(|e| e.path == name)?;
+        let data = read(path, &name).ok()?;
+        if !entry.symlink {
+            return Some(data);
+        }
+        let target = String::from_utf8_lossy(&data).trim().to_string();
+        let dir = name.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        name = resolve(dir, &target)?;
+    }
+    None
+}
+
+/// Join a symlink target onto the link's folder, inside the image.
+fn resolve(dir: &str, target: &str) -> Option<String> {
+    let mut parts: Vec<&str> =
+        if target.starts_with('/') { vec![] } else { dir.split('/').filter(|s| !s.is_empty()).collect() };
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            p => parts.push(p),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// `Name` and `X-AppImage-Version` from the `[Desktop Entry]` group of a .desktop file.
+fn desktop_fields(text: &str) -> (Option<String>, Option<String>) {
+    let (mut name, mut version) = (None, None);
+    let mut in_entry = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match key.trim() {
+            "Name" if name.is_none() => name = Some(value.to_string()),
+            "X-AppImage-Version" => version = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    (name, version)
 }
 
 pub fn inspect(path: &Path) -> Info {
     let mut info = Info::default();
-    let Some(p) = path.to_str() else { return info };
-    let listing = match run_bytes(60, "7z", &["l", "-slt", p]) {
+    let listing = match path.to_str().ok_or_else(|| "path is not valid UTF-8".to_string()).and_then(|p| {
+        if !have("7z") {
+            return Err("7z isn't installed, so upcheck can't look inside AppImages".into());
+        }
+        run_bytes(60, "7z", &["l", "-slt", p])
+    }) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-        Err(_) => return info,
+        Err(e) => {
+            info.error = Some(e);
+            info.version = name_version(path);
+            info.version_from_name = info.version.is_some();
+            return info;
+        }
     };
-    let files: Vec<&str> = listing.lines().filter_map(|l| l.strip_prefix("Path = ")).collect();
+    let files = entries(&listing);
+    let has = |p: &str| files.iter().any(|e| e.path == p);
 
     // 1. The top-level .desktop file: display name and, sometimes, X-AppImage-Version.
-    if let Some(desktop) = files.iter().find(|f| f.ends_with(".desktop") && !f.contains('/')) {
-        if let Some(text) = read(path, desktop) {
-            let text = String::from_utf8_lossy(&text);
-            for line in text.lines() {
-                if let Some(v) = line.strip_prefix("Name=") {
-                    info.name.get_or_insert_with(|| v.trim().to_string());
-                }
-                if let Some(v) = line.strip_prefix("X-AppImage-Version=") {
-                    info.version = Some(v.trim().to_string());
-                }
-            }
+    if let Some(desktop) = files.iter().find(|e| e.path.ends_with(".desktop") && !e.path.contains('/')) {
+        if let Some(text) = read_following(path, &files, desktop.path) {
+            let (name, version) = desktop_fields(&String::from_utf8_lossy(&text));
+            info.name = name;
+            info.version = version;
         }
     }
 
     // 2. Electron apps: update source in app-update.yml, version in app.asar's package.json.
-    if files.contains(&"resources/app-update.yml") {
-        if let Some(yml) = read(path, "resources/app-update.yml") {
+    if has("resources/app-update.yml") {
+        if let Some(yml) = read_following(path, &files, "resources/app-update.yml") {
             let yml = String::from_utf8_lossy(&yml);
             let field = |key: &str| {
                 yml.lines()
-                    .find_map(|l| l.strip_prefix(key).map(|v| v.trim().trim_matches(['"', '\'']).to_string()))
+                    .find_map(|l| l.trim().strip_prefix(key).map(|v| v.trim().trim_matches(['"', '\'']).to_string()))
+                    .filter(|v| !v.is_empty())
             };
             if field("provider:").as_deref() == Some("github") {
                 if let (Some(o), Some(r)) = (field("owner:"), field("repo:")) {
@@ -64,32 +175,37 @@ pub fn inspect(path: &Path) -> Info {
             info.self_updates = true;
         }
     }
-    if info.version.is_none() && files.contains(&"resources/app.asar") {
-        if let Some(asar) = read(path, "resources/app.asar") {
+    if info.version.is_none() && has("resources/app.asar") {
+        if let Some(asar) = read_following(path, &files, "resources/app.asar") {
             info.version = asar_version(&asar);
         }
     }
 
     // 3. Fall back to a version in the file name, e.g. "DemoApp-0.2.50-linux-x64.AppImage".
     if info.version.is_none() {
-        info.version = path.file_name().and_then(|n| version_in_name(&n.to_string_lossy()));
+        info.version = name_version(path);
+        info.version_from_name = info.version.is_some();
     }
     info
+}
+
+fn name_version(path: &Path) -> Option<String> {
+    path.file_name().and_then(|n| version_in_name(&n.to_string_lossy()))
 }
 
 /// Read the top-level package.json version from an Electron .asar archive.
 /// Layout: [4: 4][4: header size][4: payload size][4: JSON length][JSON...]; file data starts at 8 + header size.
 fn asar_version(asar: &[u8]) -> Option<String> {
-    let u32_at = |i: usize| Some(u32::from_le_bytes(asar.get(i..i + 4)?.try_into().ok()?) as usize);
+    let u32_at = |i: usize| Some(u32::from_le_bytes(asar.get(i..i.checked_add(4)?)?.try_into().ok()?) as usize);
     let header_size = u32_at(4)?;
     let json_len = u32_at(12)?;
-    let header: serde_json::Value = serde_json::from_slice(asar.get(16..16 + json_len)?).ok()?;
+    let header: serde_json::Value = serde_json::from_slice(asar.get(16..16usize.checked_add(json_len)?)?).ok()?;
     let entry = header.pointer("/files/package.json")?;
     let offset: usize = entry.get("offset")?.as_str()?.parse().ok()?;
-    let size = entry.get("size")?.as_u64()? as usize;
-    let start = 8 + header_size + offset;
-    let pkg: serde_json::Value = serde_json::from_slice(asar.get(start..start + size)?).ok()?;
-    pkg.get("version")?.as_str().map(str::to_string)
+    let size = usize::try_from(entry.get("size")?.as_u64()?).ok()?;
+    let start = 8usize.checked_add(header_size)?.checked_add(offset)?;
+    let pkg: serde_json::Value = serde_json::from_slice(asar.get(start..start.checked_add(size)?)?).ok()?;
+    pkg.get("version")?.as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string)
 }
 
 /// Find a dotted version such as 1.2.3 between separators in a file name.
@@ -98,15 +214,14 @@ pub fn version_in_name(name: &str) -> Option<String> {
         .map(|part| part.trim_start_matches(['v', 'V']))
         .map(|part| part.trim_end_matches(".AppImage").trim_end_matches(".appimage"))
         .find(|part| {
-            part.contains('.')
-                && part.split('.').all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+            part.contains('.') && part.split('.').all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
         })
         .map(str::to_string)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::version_in_name;
+    use super::*;
 
     #[test]
     fn finds_versions_in_names() {
@@ -114,5 +229,37 @@ mod tests {
         assert_eq!(version_in_name("demomusic-0.18.0-x86_64.AppImage").as_deref(), Some("0.18.0"));
         assert_eq!(version_in_name("DemoLauncher_v0.2.4_linux.AppImage").as_deref(), Some("0.2.4"));
         assert_eq!(version_in_name("T3-Code-x86_64.AppImage"), None);
+    }
+
+    #[test]
+    fn matches_whole_versions_only() {
+        assert!(contains_version(b"demopalette v0.31.0 (commit abc)", b"0.31.0"));
+        assert!(contains_version(b"0.31.0", b"0.31.0"));
+        assert!(!contains_version(b"v10.31.0 ", b"0.31.0"));
+        assert!(!contains_version(b"v0.31.01 ", b"0.31.0"));
+        assert!(!contains_version(b"v0.31.0.2 ", b"0.31.0"));
+        assert!(!contains_version(b"1.0.31.0 ", b"0.31.0"));
+        assert!(contains_version(b"0.131.0+g4f9ec1e\0", b"0.131.0+g4f9ec1e"));
+        assert!(!contains_version(b"x", b""));
+    }
+
+    #[test]
+    fn reads_symlinks_in_listing() {
+        let listing = "Path = epic.desktop\nFolder = -\nMode = lrwxrwxrwx\n\nPath = epic.png\nMode = -rw-r--r--\n";
+        let e = entries(listing);
+        assert_eq!(e.len(), 2);
+        assert!(e[0].symlink && !e[1].symlink);
+        assert_eq!(resolve("", "usr/share/applications/epic.desktop").as_deref(), Some("usr/share/applications/epic.desktop"));
+        assert_eq!(resolve("usr/bin", "../lib/x").as_deref(), Some("usr/lib/x"));
+        assert_eq!(resolve("", "/usr/x").as_deref(), Some("usr/x"));
+        assert_eq!(resolve("", "../x"), None);
+    }
+
+    #[test]
+    fn reads_desktop_entry_only() {
+        let text = "[Desktop Entry]\nName=DemoPalette\nName[de]=X\nX-AppImage-Version=\n[Desktop Action new]\nName=New window\n";
+        assert_eq!(desktop_fields(text), (Some("DemoPalette".into()), None));
+        let text = "[Desktop Entry]\nName = Epic\nX-AppImage-Version=1.2.3\n";
+        assert_eq!(desktop_fields(text), (Some("Epic".into()), Some("1.2.3".into())));
     }
 }
