@@ -147,17 +147,36 @@ pub fn collect(cfg: &Config, distrobox: bool) -> Vec<Row> {
     }
     rows.extend(state_error);
     rows.retain(|r| !ignore.contains(&r.name.to_lowercase()));
-    // The same app installed twice (per user and system-wide) gets two rows: tell them apart by kind,
-    // so the window tracks each one's update separately.
-    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for r in &rows {
-        *seen.entry(r.name.to_lowercase()).or_default() += 1;
-    }
-    for r in rows.iter_mut().filter(|r| seen[&r.name.to_lowercase()] > 1) {
-        r.name = format!("{} ({})", r.name, r.kind);
-    }
+    unique_names(&mut rows);
     rows.sort_by(|a, b| a.status.cmp(&b.status).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     rows
+}
+
+/// The same app installed twice (per user and system-wide, or two branches) gets two rows.
+/// Give each its own name, so the window tracks each one's update separately:
+/// first by where it is ("Firefox (system)"), then by number ("Firefox (user) 2").
+fn unique_names(rows: &mut [Row]) {
+    let count = |rows: &[Row]| {
+        let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for r in rows {
+            *seen.entry(r.name.to_lowercase()).or_default() += 1;
+        }
+        seen
+    };
+    let seen = count(rows);
+    for r in rows.iter_mut().filter(|r| seen[&r.name.to_lowercase()] > 1) {
+        let place = r.kind.strip_prefix("flatpak ").unwrap_or(&r.kind);
+        r.name = format!("{} ({place})", r.name);
+    }
+    let seen = count(rows);
+    let mut nth: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for r in rows.iter_mut().filter(|r| seen[&r.name.to_lowercase()] > 1) {
+        let n = nth.entry(r.name.to_lowercase()).or_default();
+        *n += 1;
+        if *n > 1 {
+            r.name = format!("{} {n}", r.name);
+        }
+    }
 }
 
 /// Print the report. Returns the exit code: 0 when every check ran, 2 when some couldn't.
@@ -468,7 +487,7 @@ fn get_into(
 /// Check a download: its SHA-256 when GitHub lists one; for an AppImage, its header
 /// (a runnable ELF program marked as an AppImage) and that every file inside reads back whole.
 fn verify(path: &Path, sha256: Option<&str>, kind: &str) -> Result<(), String> {
-    let mut head = [0u8; 18];
+    let mut head = [0u8; 20];
     let n = std::fs::File::open(path)
         .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
         .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -483,6 +502,14 @@ fn verify(path: &Path, sha256: Option<&str>, kind: &str) -> Result<(), String> {
     {
         return Err("the download is not an AppImage".into());
     }
+    // Built for this computer's processor (the ELF machine at byte 18), so it can run here.
+    if kind == "appimage" {
+        if let Some(want) = host_machine() {
+            if u16::from_le_bytes([head[18], head[19]]) != want || head[5] != 1 {
+                return Err(format!("the download is an AppImage for a different kind of processor, not {}", std::env::consts::ARCH));
+            }
+        }
+    }
     if let Some(want) = sha256 {
         let got = util::sha256(path)?;
         if got != want {
@@ -493,6 +520,18 @@ fn verify(path: &Path, sha256: Option<&str>, kind: &str) -> Result<(), String> {
         appimage::validate(path)?;
     }
     Ok(())
+}
+
+/// This computer's ELF machine number, for the processors upcheck knows.
+fn host_machine() -> Option<u16> {
+    match std::env::consts::ARCH {
+        "x86_64" => Some(0x3e),
+        "aarch64" => Some(0xb7),
+        "x86" => Some(0x03),
+        "arm" => Some(0x28),
+        "riscv64" => Some(0xf3),
+        _ => None,
+    }
 }
 
 /// Install a Flatpak bundle where the app already is; for a new app, per user.
@@ -633,7 +672,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("upcheck-replace-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (new, target) = (dir.join("download"), dir.join("App-1.0.AppImage"));
-        let image = |tail: &[u8]| [b"\x7fELF\x02\x01\x01\x00AI\x02\0\0\0\0\0\x02\x00".as_slice(), tail].concat();
+        let machine = host_machine().unwrap_or(0).to_le_bytes();
+        let image = |tail: &[u8]| [b"\x7fELF\x02\x01\x01\x00AI\x02\0\0\0\0\0\x02\x00".as_slice(), &machine, tail].concat();
         // First install: nothing to back up; undo removes it.
         std::fs::write(&new, image(b"one")).unwrap();
         let swap = replace_file(&new, &target).unwrap();
@@ -664,12 +704,27 @@ mod tests {
         no_type[16] = 0;
         std::fs::write(&new, no_type).unwrap();
         assert_eq!(verify(&new, None, "appimage").unwrap_err(), "the download is not an AppImage");
+        if host_machine().is_some() {
+            let mut other = image(b"x");
+            other[18] ^= 0x40;
+            std::fs::write(&new, other).unwrap();
+            assert!(verify(&new, None, "appimage").unwrap_err().contains("different kind of processor"));
+        }
         std::fs::write(&new, b"\x7fELF\x02\x01\x01\x00\x00\x00\x00 plain program").unwrap();
         assert!(verify(&new, None, "appimage").is_err());
         std::fs::write(&new, b"<html>").unwrap();
         assert!(verify(&new, None, "appimage").is_err());
         assert!(verify(&new, Some("00"), "other").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn names_duplicate_rows_apart() {
+        let r = |name: &str, kind: &str| Row::new(name, kind);
+        let mut rows = vec![r("Firefox", "flatpak user"), r("Firefox", "flatpak system"), r("Gimp", "flatpak user"), r("Gimp", "flatpak user"), r("Zed", "appimage")];
+        unique_names(&mut rows);
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["Firefox (user)", "Firefox (system)", "Gimp (user)", "Gimp (user) 2", "Zed"]);
     }
 
     #[test]

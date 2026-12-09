@@ -36,12 +36,13 @@ pub fn validate(path: &Path) -> Result<(), String> {
     if !have("7z") {
         return Err("7z isn't installed, so upcheck can't check the download".into());
     }
-    list(path).map_err(|e| format!("the download is damaged: {e}"))?;
+    // A timeout or a 7z that won't start says nothing about the file; anything else means it's damaged.
+    let damaged = |e: String| if e.contains("took longer") || e.starts_with("could not start") { e } else { format!("the download is damaged: {e}") };
+    list(path).map_err(damaged)?;
     let p = path.to_str().ok_or("path is not valid UTF-8")?;
+    // `run_raw` reports a timeout itself.
     match crate::util::run_raw(600, "7z", &["t", p])? {
         out if out.status.success() => Ok(()),
-        // `timeout` exits 124 when it stops the test.
-        out if out.status.code() == Some(124) => Err("checking the download took over 10 minutes, so it was stopped".into()),
         _ => Err("the download is damaged: its files don't read back whole".into()),
     }
 }

@@ -98,7 +98,8 @@ pub fn flatpak(claimed: &HashSet<String>, ignore: &HashSet<String>) -> Vec<Row> 
             row.installed = Some("all current".into());
         } else {
             row.status = Status::Update;
-            row.latest = Some(plural(runtimes.len(), "update"));
+            // Count every branch that updates (the fix updates them all), not just the distinct names.
+            row.latest = Some(plural(pending.len(), "update"));
             row.note = Some(list_some(&runtimes));
             // Only these refs, so apps (including ignored ones) aren't updated along the way.
             let refs: Vec<String> = pending.iter().map(|(id, branch)| format!("{id}//{branch}")).collect();
@@ -243,12 +244,12 @@ struct Image {
     version: Option<String>,
 }
 
-/// Prose, so the GUI shows no button: a restart is the user's call.
 /// "1 update", "3 updates".
 fn plural(n: usize, what: &str) -> String {
     if n == 1 { format!("1 {what}") } else { format!("{n} {what}s") }
 }
 
+/// Prose, so the GUI shows no button: a restart is the user's call.
 fn restart_text(version: Option<&str>) -> String {
     match version {
         Some(v) => format!("Restart the computer to finish installing {v}. It is already downloaded."),

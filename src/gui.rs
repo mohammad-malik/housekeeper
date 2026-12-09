@@ -902,6 +902,10 @@ impl Gui {
         if matches!(row.status, Status::UpToDate | Status::Error) {
             return None;
         }
+        // A broken config makes these rows stale and every `upcheck get` fail: show only jobs already under way.
+        if self.error.is_some() && !self.jobs.get(&row.name).is_some_and(Job::active) {
+            return None;
+        }
         let install = row.status == Status::NotInstalled;
         let status = |icon, text: &str, color| Some((icon, text.to_string(), Some(color)));
         match self.jobs.get(&row.name) {
@@ -944,15 +948,24 @@ impl Gui {
         // Screen readers get the full versions, which the pill may shorten.
         let versions = match (row.installed.as_deref(), row.latest.as_deref()) {
             (Some(a), Some(b)) => format!(" from {a} to {b}"),
-            (None, Some(b)) => format!(", version {b}"),
+            // A count ("3 updates") isn't a version.
+            (None, Some(b)) if !is_count(row) => format!(", version {b}"),
             _ => String::new(),
         };
         // The one thing left to do gets the filled primary button, since the header shows none.
         let kind = if self.solo.as_deref() == Some(name.as_str()) { Kind::Primary } else { Kind::Secondary };
         match row.action() {
             Action::Run(cmd) => {
-                let r = button_for(ui, &label, &format!("{label} {name}{versions}"), Some(icon), kind, !busy);
-                let r = if busy { r.on_hover_text("Wait for the current update to finish.") } else { r.on_hover_text(format!("Runs in the background:\n{hover}")) };
+                // A check under way may change this row, so wait for it.
+                let wait = busy || self.checking;
+                let r = button_for(ui, &label, &format!("{label} {name}{versions}"), Some(icon), kind, !wait);
+                let r = if busy {
+                    r.on_hover_text("Wait for the current update to finish.")
+                } else if self.checking {
+                    r.on_hover_text("Available when the check finishes.")
+                } else {
+                    r.on_hover_text(format!("Runs in the background:\n{hover}"))
+                };
                 if r.clicked() {
                     self.start_jobs(ui.ctx(), vec![(name.clone(), with_self(&cmd))]);
                 }
@@ -1443,6 +1456,12 @@ fn kind_label(kind: &str) -> String {
     out
 }
 
+/// Flatpak runtimes and containers report a count ("3 updates"), not a version.
+fn is_count(row: &Row) -> bool {
+    let latest = row.latest.as_deref().unwrap_or("");
+    row.installed.is_none() && (latest.ends_with(" update") || latest.ends_with(" updates"))
+}
+
 /// Versions next to the action: a tinted "installed → latest" pill for updates, plain text otherwise.
 /// Long build IDs drop the part both versions share; hover shows them in full.
 /// `room` is the width it may take; long versions are shortened to fit.
@@ -1453,12 +1472,13 @@ fn version_ui(ui: &mut Ui, row: &Row, narrow: bool, done: bool, room: f32) {
     // About 7.3 px a character at 13 px; the pill's padding and arrow take the rest.
     let chars = |extra: f32, n: f32| (((room - extra) / 7.3 / n).floor() as usize).clamp(6, if narrow { 14 } else { 18 });
     let fmt = |size: f32, fam: &str, color: Color32| egui::TextFormat { font_id: font(size, fam), color, valign: Align::Center, ..Default::default() };
-    // Flatpak runtimes and containers report a count ("3 updates"), not a version.
-    let count = installed.is_empty() && (latest.ends_with(" update") || latest.ends_with(" updates"));
+    let count = is_count(row);
     let mut job = LayoutJob::default();
     let full;
     match row.status {
         // Just updated or installed: the new version, plain, until the re-check confirms it.
+        // A count ("3 updates") once updated: the action column already says "Updated".
+        Status::Update if done && count => return,
         Status::Update | Status::NotInstalled if done => {
             job.append(&elide(latest, chars(11.0, 1.0)), 0.0, fmt(13.0, "", p.dim));
             full = format!("{} {latest}", if row.status == Status::NotInstalled { "Installed" } else { "Updated to" });
