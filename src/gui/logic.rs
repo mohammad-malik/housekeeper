@@ -45,7 +45,7 @@ pub struct Entry {
     pub alt: Option<String>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Page {
     Updates,
     Manage,

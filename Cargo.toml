@@ -13,6 +13,10 @@ serde_json = { version = "1.0.157", features = ["arbitrary_precision"] }
 toml = "1.2.3"
 toml_edit = "0.25"
 
+[dev-dependencies]
+# Headless windows and simulated keys for the window's keyboard tests.
+gpui-kit = { version = "0.13.0", features = ["test-support"] }
+
 [profile.release]
 strip = true
 lto = true

@@ -8,6 +8,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::form::{Field, Form as FormLayout};
 use gpui_kit::component::input::Input;
+use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::progress::ProgressCircle;
 use gpui_kit::component::radio::RadioGroup;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -27,6 +28,12 @@ fn lucide(name: Lucide) -> Icon {
 
 impl Render for Gui {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A focused control that went away (a closed form, a finished button) leaves nothing
+        // focused, and the shortcuts with it: hand focus back to the window.
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus, cx);
+        }
+        self.reveal_row(window);
         let theme = cx.theme();
         let (bg, fg, border) = (theme.background, theme.foreground, theme.border);
         let width = window.viewport_size().width;
@@ -45,6 +52,8 @@ impl Render for Gui {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::on_check_again))
             .on_action(cx.listener(Self::on_back))
+            .on_action(cx.listener(Self::on_line_up))
+            .on_action(cx.listener(Self::on_line_down))
             .on_action(cx.listener(Self::on_page_up))
             .on_action(cx.listener(Self::on_page_down))
             .on_action(cx.listener(Self::on_top))
@@ -62,8 +71,16 @@ impl Render for Gui {
                     .child(div().id("body").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(column().px_6().py_5().child(body)))
                     .vertical_scrollbar(&self.scroll),
             )
-            .when(!self.log.is_empty() && self.view == Page::Updates, |this| {
-                this.child(div().w_full().border_t_1().border_color(border).child(column().px_6().py_2().child(self.log_panel(window, cx))))
+            // On both pages, so a running update stays in sight while managing apps.
+            .when(!self.log.is_empty(), |this| {
+                this.child(
+                    div()
+                        .w_full()
+                        .border_t_1()
+                        .border_color(border)
+                        .track_focus(&self.log_handle)
+                        .child(column().px_6().py_2().child(self.log_panel(window, cx))),
+                )
             })
     }
 }
@@ -71,6 +88,29 @@ impl Render for Gui {
 /// A centred column no wider than `COLUMN`.
 fn column() -> Div {
     div().w_full().max_w(px(COLUMN)).mx_auto()
+}
+
+/// Green for "done" text: the theme's in dark mode, a darker one on white so it reads (4.5:1).
+fn ok_color(cx: &App) -> Hsla {
+    let theme = cx.theme();
+    if theme.is_dark() { theme.success } else { gpui_kit::rgb(0x15803d).into() }
+}
+
+/// Red for failure text: the theme's in dark mode, a darker one on white so it reads (4.5:1).
+fn bad_color(cx: &App) -> Hsla {
+    let theme = cx.theme();
+    if theme.is_dark() { theme.danger } else { gpui_kit::rgb(0xb91c1c).into() }
+}
+
+/// A one-line result of the last change (an app ticked, an editor opened), read out when it changes.
+fn note_line(failed: bool, note: String, cx: &App) -> Div {
+    let theme = cx.theme();
+    let (icon, color) = if failed { (IconName::CircleAlert, bad_color(cx)) } else { (IconName::CircleCheck, ok_color(cx)) };
+    h_flex()
+        .gap_2()
+        .items_start()
+        .child(Icon::new(icon).size(px(16.)).flex_shrink_0().mt_0p5().text_color(color))
+        .child(LiveRegion::new("manage-note", note).flex_1().min_w_0().text_color(if failed { color } else { theme.muted_foreground }))
 }
 
 /// Small grey text.
@@ -112,7 +152,7 @@ impl Gui {
         } else if first_check || verifying || rechecking || busy {
             (Tile::Spin, theme.secondary, theme.muted_foreground)
         } else if self.error.is_some() {
-            (Tile::Icon(Icon::new(IconName::TriangleAlert)), theme.danger.opacity(0.12), theme.danger)
+            (Tile::Icon(Icon::new(IconName::TriangleAlert)), theme.danger.opacity(0.12), bad_color(cx))
         } else if pending > 0 {
             (Tile::Icon(lucide(Lucide::Download)), theme.primary, theme.primary_foreground)
         } else if missing > 0 {
@@ -120,7 +160,7 @@ impl Gui {
         } else if unverified > 0 {
             (Tile::Icon(Icon::new(IconName::Check)), theme.secondary, theme.muted_foreground)
         } else {
-            (Tile::Icon(Icon::new(IconName::Check)), theme.success.opacity(0.14), theme.success)
+            (Tile::Icon(Icon::new(IconName::Check)), theme.success.opacity(0.14), ok_color(cx))
         };
         let title = if first_check {
             "Checking for updates…".to_string()
@@ -177,6 +217,7 @@ impl Gui {
             Tile::Icon(i) => d.child(i.size(px(20.)).text_color(tile_fg)),
         });
 
+        let bad = bad_color(cx);
         let titles = v_flex()
             .flex_1()
             .min_w_0()
@@ -185,7 +226,7 @@ impl Gui {
                 h_flex()
                     .gap_2()
                     .min_w_0()
-                    .child(div().text_lg().font_semibold().truncate().child(title))
+                    .child(LiveRegion::new("title", title).text_lg().font_semibold().truncate())
                     .when(pending > 0 && !first_check && !busy && self.error.is_none(), |d| {
                         d.child(Tag::primary().rounded_full().child(pending.to_string()))
                     }),
@@ -195,9 +236,9 @@ impl Gui {
                     .min_w_0()
                     .text_color(theme.muted_foreground)
                     .when_some(failed_text, |d, f| {
-                        d.child(div().flex_shrink_0().font_medium().text_color(theme.danger).child(f)).child(div().flex_shrink_0().px_1p5().child("·"))
+                        d.child(div().flex_shrink_0().font_medium().text_color(bad).child(f)).child(div().flex_shrink_0().px_1p5().child("·"))
                     })
-                    .child(div().min_w_0().truncate().child(subtitle)),
+                    .child(LiveRegion::new("subtitle", subtitle).min_w_0().truncate()),
             );
 
         // Buttons on the right, in reading order for Tab.
@@ -243,7 +284,7 @@ impl Gui {
                 .label(label)
                 .disabled(checking)
                 .tooltip(hover)
-                .on_click(cx.listener(move |this, _, _, cx| this.start_jobs(tasks.clone(), cx)))
+                .on_click(cx.listener(move |this, _, window, cx| this.start_jobs(tasks.clone(), window, cx)))
         });
         let count = progress.map(|_| format!("{} of {all}", (done + 1).min(all)));
         let actions = h_flex()
@@ -282,10 +323,7 @@ impl Gui {
                             .icon(IconName::Settings2)
                             .label("Manage apps")
                             .tooltip("Choose which apps are checked, or add one")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.view = Page::Manage;
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(|this, _, window, cx| this.set_page(Page::Manage, window, cx))),
                     ),
             )
     }
@@ -296,7 +334,9 @@ impl Gui {
         let theme = cx.theme().clone();
         let mut out = v_flex().gap_6();
         if let Some(e) = self.error.clone() {
-            out = out.child(error_banner(&e, cx));
+            // "Edit tracked apps" says here whether an editor opened.
+            let note = self.manage_note.clone().map(|(failed, n)| note_line(failed, n, cx));
+            out = out.child(v_flex().gap_3().child(error_banner(&e, cx)).children(note));
         }
         if self.checking && self.rows.is_empty() {
             if self.error.is_none() {
@@ -325,7 +365,7 @@ impl Gui {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(Icon::new(IconName::Check).size(px(26.)).text_color(theme.success)),
+                            .child(Icon::new(IconName::Check).size(px(26.)).text_color(ok_color(cx))),
                     )
                     .child(div().text_color(theme.muted_foreground).child(sub)),
             );
@@ -358,7 +398,7 @@ impl Gui {
             // One action column per section, as wide as its widest button, so versions line up.
             // In a narrow window each row fits only what it shows now.
             let slot = list.iter().map(|r| self.slot_width(r, !narrow)).fold(0.0, f32::max);
-            let compact = status == Status::Error;
+            let compact = false;
             let items: Vec<AnyElement> = list
                 .iter()
                 .map(|r| {
@@ -389,7 +429,7 @@ impl Gui {
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.secondary.opacity(0.6)))
                 .on_click(cx.listener(toggle))
-                .child(Icon::new(IconName::CircleCheck).size(px(18.)).text_color(theme.success))
+                .child(Icon::new(IconName::CircleCheck).size(px(18.)).text_color(ok_color(cx)))
                 .child(div().font_medium().child(title))
                 .child(Tag::secondary().rounded_full().child(n.to_string()))
                 .child(div().flex_1())
@@ -454,7 +494,8 @@ impl Gui {
         let max = if narrow { 12 } else { 18 };
         let (versions, full) = versions(row, max, done, narrow);
         let name_line = |d: Div| {
-            let name = div().font_medium().truncate().child(row.name.clone());
+            // A narrow row has little room: let a long name take a second line before cutting it.
+            let name = div().font_medium().map(|n| if narrow && !compact { n.line_height(px(18.)).line_clamp(2) } else { n.truncate() }).child(row.name.clone());
             let kind = div().text_xs().text_color(theme.muted_foreground).truncate().child(kind_label(&row.kind));
             if compact {
                 d.child(h_flex().gap_2().min_w_0().child(name.flex_shrink(1.)).child(kind.flex_shrink_0().max_w(px(220.))))
@@ -474,13 +515,15 @@ impl Gui {
             Some(Job::Failed { reason, log_at }) => {
                 let what = if row.status == Status::NotInstalled { "Install failed" } else { "Update failed" };
                 let at = *log_at;
+                let bad = bad_color(cx);
+                let name = row.name.clone();
                 Some(
                     h_flex()
                         .pl(indent)
                         .gap_2()
                         .min_w_0()
-                        .child(Icon::new(IconName::CircleX).size(px(14.)).text_color(theme.danger))
-                        .child(div().min_w_0().truncate().text_xs().text_color(theme.danger).child(format!("{what}: {reason}")))
+                        .child(Icon::new(IconName::CircleX).size(px(14.)).flex_shrink_0().text_color(bad))
+                        .child(div().min_w_0().truncate().text_xs().text_color(bad).child(format!("{what}: {reason}")))
                         .child(
                             Button::new(SharedString::from(format!("log-{}", row.name)))
                                 .link()
@@ -488,7 +531,7 @@ impl Gui {
                                 .label("Show log")
                                 .accessibility_label(format!("Show the log for {}", row.name))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.show_log(Some(at));
+                                    this.show_row_log(&name, at);
                                     cx.notify();
                                 })),
                         ),
@@ -504,8 +547,15 @@ impl Gui {
             };
             div().pl(indent).text_xs().text_color(theme.muted_foreground).child(hint)
         });
+        // A failed row records where it is drawn, so "Show log" can scroll it back into view.
+        let track = failed.is_some().then(|| {
+            let (bounds, name) = (self.row_bounds.clone(), row.name.clone());
+            canvas(move |b, _, _| bounds.borrow_mut().insert(name, b), |_, _, _, _| {}).absolute().size_full()
+        });
         v_flex()
             .id(SharedString::from(format!("row-{}", row.name)))
+            .relative()
+            .children(track)
             .px_4()
             .py(px(if compact { 8. } else { 12. }))
             .gap_1()
@@ -528,7 +578,7 @@ impl Gui {
         let kind = match look {
             ActionLook::Waiting => return Some(state(lucide(Lucide::Clock).size(px(15.)).into_any_element(), theme.muted_foreground, label)),
             ActionLook::Running => return Some(state(Spinner::new().small().color(theme.primary).into_any_element(), theme.foreground, label)),
-            ActionLook::Done => return Some(state(small(IconName::CircleCheck), theme.success, label)),
+            ActionLook::Done => return Some(state(small(IconName::CircleCheck), ok_color(cx), label)),
             ActionLook::Launched => return Some(state(small(IconName::SquareTerminal), theme.muted_foreground, label)),
             ActionLook::Button(k) => k,
         };
@@ -573,7 +623,7 @@ impl Gui {
             Action::Open(_) => b.tooltip(hover).accessibility_label(format!("Open the download page for {name}")),
             Action::None => return None,
         };
-        Some(b.on_click(cx.listener(move |this, _, _, cx| this.act(&row_c, cx))).into_any_element())
+        Some(b.on_click(cx.listener(move |this, _, window, cx| this.act(&row_c, window, cx))).into_any_element())
     }
 
     // ── Activity log ──────────────────────────────────────────────────────────
@@ -593,14 +643,18 @@ impl Gui {
                     .label("Activity")
                     .accessibility_label(format!("{} activity{summary}", if open { "Hide" } else { "Show" }))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        // An ordinary open shows the latest lines.
                         this.log_open = !open;
                         this.log_focus = None;
+                        if !open {
+                            this.log_scroll.scroll_to_bottom();
+                        }
                         cx.notify();
                     })),
             )
             .when(!open, |d| {
                 d.when_some(last, |d, (kind, time, text)| {
-                    let c = if kind == LogKind::Failed { theme.danger } else { theme.muted_foreground };
+                    let c = if kind == LogKind::Failed { bad_color(cx) } else { theme.muted_foreground };
                     d.child(div().flex_1().min_w_0().truncate().text_xs().text_color(c).child(format!("{time}  {text}")))
                 })
             });
@@ -611,19 +665,21 @@ impl Gui {
         for (kind, time, line) in &self.log {
             match kind {
                 LogKind::Done | LogKind::Failed => {
-                    let (icon, c) = if *kind == LogKind::Done { (IconName::CircleCheck, theme.success) } else { (IconName::CircleX, theme.danger) };
+                    let (icon, c) = if *kind == LogKind::Done { (IconName::CircleCheck, ok_color(cx)) } else { (IconName::CircleX, bad_color(cx)) };
                     groups.push(
                         v_flex().pb_2().child(
                             h_flex()
                                 .gap_2()
-                                .child(div().w(px(40.)).text_xs().text_color(theme.muted_foreground).child(time.clone()))
-                                .child(Icon::new(icon).size(px(14.)).text_color(c))
-                                .child(div().font_medium().text_color(c).child(line.clone())),
+                                .items_start()
+                                .child(div().w(px(40.)).flex_shrink_0().text_xs().text_color(theme.muted_foreground).child(time.clone()))
+                                .child(Icon::new(icon).size(px(14.)).flex_shrink_0().mt_0p5().text_color(c))
+                                .child(div().flex_1().min_w_0().font_medium().text_color(c).child(line.clone())),
                         ),
                     );
                 }
                 LogKind::Output => {
-                    let out = div().pl(px(62.)).font_family(theme.mono_font_family.clone()).text_xs().text_color(theme.muted_foreground).child(line.clone());
+                    // Lined up under the heading text: time (40) + gap (8) + icon (14) + gap (8).
+                    let out = div().pl(px(70.)).font_family(theme.mono_font_family.clone()).text_xs().text_color(theme.muted_foreground).child(line.clone());
                     match groups.last_mut() {
                         Some(g) => *g = std::mem::replace(g, v_flex()).child(out),
                         None => groups.push(v_flex().child(out)),
@@ -660,11 +716,7 @@ impl Gui {
                     .icon(IconName::ChevronLeft)
                     .tooltip("Back to updates (Esc)")
                     .accessibility_label("Back to updates")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.view = Page::Updates;
-                        this.form = None;
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(|this, _, window, cx| this.set_page(Page::Updates, window, cx))),
             )
             .child(
                 v_flex()
@@ -672,7 +724,7 @@ impl Gui {
                     .min_w_0()
                     .gap_0p5()
                     .child(div().text_lg().font_semibold().truncate().child("Manage apps"))
-                    .child(div().text_color(theme.muted_foreground).truncate().child(sub)),
+                    .child(LiveRegion::new("manage-sub", sub).text_color(theme.muted_foreground)),
             )
             .child(
                 Button::new("edit-raw")
@@ -689,13 +741,7 @@ impl Gui {
         let theme = cx.theme().clone();
         let mut out = v_flex().gap_5();
         if let Some((failed, note)) = self.manage_note.clone() {
-            let (icon, color) = if failed { (IconName::CircleAlert, theme.danger) } else { (IconName::CircleCheck, theme.success) };
-            out = out.child(
-                h_flex()
-                    .gap_2()
-                    .child(Icon::new(icon).size(px(16.)).text_color(color))
-                    .child(div().text_color(if failed { theme.danger } else { theme.muted_foreground }).child(note)),
-            );
+            out = out.child(note_line(failed, note, cx));
         }
         out = out.child(match &self.form {
             Some(f) => self.form_view(f, cx).into_any_element(),
@@ -802,7 +848,7 @@ impl Gui {
             Place::AppImage => Field::new().label("File").child(
                 h_flex()
                     .gap_2()
-                    .child(div().flex_1().child(Input::new(&f.path)))
+                    .child(div().flex_1().child(Input::new(&f.path).aria_label("File")))
                     .when(picker, |d| {
                         d.child(
                             Button::new("browse")
@@ -814,12 +860,12 @@ impl Gui {
                         )
                     }),
             ),
-            Place::Flatpak => Field::new().label("Flatpak ID").child(Input::new(&f.flatpak)),
-            Place::Rpm => Field::new().label("Package").child(Input::new(&f.rpm)),
+            Place::Flatpak => Field::new().label("Flatpak ID").child(Input::new(&f.flatpak).aria_label("Flatpak ID")),
+            Place::Rpm => Field::new().label("Package").child(Input::new(&f.rpm).aria_label("Package")),
         };
         let mut layout = FormLayout::new()
             .label_layout(Axis::Horizontal)
-            .child(Field::new().label("Name").child(Input::new(&f.name)))
+            .child(Field::new().label("Name").child(Input::new(&f.name).aria_label("Name")))
             .child(
                 Field::new().label("Installed as").child(
                     RadioGroup::horizontal("place")
@@ -849,11 +895,11 @@ impl Gui {
             );
         layout = match f.source {
             Source::Github => layout
-                .child(Field::new().label("Repository").child(Input::new(&f.repo)))
-                .child(Field::new().label("File ending").child(Input::new(&f.asset))),
+                .child(Field::new().label("Repository").child(Input::new(&f.repo).aria_label("Repository")))
+                .child(Field::new().label("File ending").child(Input::new(&f.asset).aria_label("File ending"))),
             Source::Json => layout
-                .child(Field::new().label("Address").child(Input::new(&f.url)))
-                .child(Field::new().label("Version at").child(Input::new(&f.pointer))),
+                .child(Field::new().label("Address").child(Input::new(&f.url).aria_label("Address")))
+                .child(Field::new().label("Version at").child(Input::new(&f.pointer).aria_label("Version at"))),
         };
         v_flex()
             .gap_4()
@@ -869,11 +915,13 @@ impl Gui {
             )
             .child(layout)
             .when_some(f.error.clone(), |d, e| {
+                let bad = bad_color(cx);
                 d.child(
                     h_flex()
                         .gap_2()
-                        .child(Icon::new(IconName::CircleAlert).size(px(16.)).text_color(theme.danger))
-                        .child(div().text_color(theme.danger).child(e)),
+                        .items_start()
+                        .child(Icon::new(IconName::CircleAlert).size(px(16.)).flex_shrink_0().mt_0p5().text_color(bad))
+                        .child(LiveRegion::new("form-error", e).assertive().flex_1().min_w_0().text_color(bad)),
                 )
             })
             .child(
@@ -881,10 +929,7 @@ impl Gui {
                     .gap_2()
                     .justify_end()
                     .child(
-                        Button::new("cancel-add").outline().label("Cancel").on_click(cx.listener(|this, _, _, cx| {
-                            this.form = None;
-                            cx.notify();
-                        })),
+                        Button::new("cancel-add").outline().label("Cancel").on_click(cx.listener(|this, _, window, cx| this.close_form(window, cx))),
                     )
                     .child(
                         Button::new("submit-add")
@@ -1011,6 +1056,8 @@ fn app_icon(name: &str, kind: &str, icon: Option<PathBuf>, size: f32, faded: boo
 
 /// Grey placeholder rows while the first check runs, shaped like the real ones.
 fn skeleton(cx: &App) -> Div {
+    // The theme's secondary grey, so the placeholders show on a dark background too.
+    let grey = cx.theme().secondary;
     let rows: Vec<AnyElement> = [150., 110., 180., 130.]
         .into_iter()
         .map(|w| {
@@ -1018,13 +1065,13 @@ fn skeleton(cx: &App) -> Div {
                 .gap_3()
                 .px_4()
                 .py_3()
-                .child(Skeleton::new().size(px(36.)).rounded_lg())
-                .child(v_flex().flex_1().gap_2().child(Skeleton::new().w(px(w)).h(px(12.))).child(Skeleton::new().w(px(70.)).h(px(9.))))
-                .child(Skeleton::new().w(px(120.)).h(px(24.)).rounded_full())
+                .child(Skeleton::new().bg(grey).size(px(36.)).rounded_lg())
+                .child(v_flex().flex_1().gap_2().child(Skeleton::new().bg(grey).w(px(w)).h(px(12.))).child(Skeleton::new().bg(grey).w(px(70.)).h(px(9.))))
+                .child(Skeleton::new().bg(grey).w(px(120.)).h(px(24.)).rounded_full())
                 .into_any_element()
         })
         .collect();
-    v_flex().gap_2().child(Skeleton::new().w(px(90.)).h(px(12.))).child(card(rows, cx))
+    v_flex().gap_2().child(Skeleton::new().bg(grey).w(px(90.)).h(px(12.))).child(card(rows, cx))
 }
 
 /// The check itself failed (say, a broken sources.toml): what's wrong, and a way to fix it.
@@ -1041,9 +1088,11 @@ fn error_banner(msg: &str, cx: &mut Context<Gui>) -> impl IntoElement + use<> {
             h_flex()
                 .gap_2()
                 .items_start()
-                .child(Icon::new(IconName::TriangleAlert).size(px(16.)).text_color(theme.danger).mt_0p5())
+                .child(Icon::new(IconName::TriangleAlert).size(px(16.)).flex_shrink_0().text_color(bad_color(cx)).mt_0p5())
                 .child(
                     v_flex()
+                        .flex_1()
+                        .min_w_0()
                         .gap_0p5()
                         .child(div().font_semibold().child(error_title(msg)))
                         .child(div().text_color(theme.muted_foreground).child("Fix it, then press Check again.")),

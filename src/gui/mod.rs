@@ -5,6 +5,8 @@
 
 mod demo;
 mod logic;
+#[cfg(test)]
+mod tests;
 mod view;
 
 use crate::config;
@@ -21,7 +23,7 @@ use std::time::Duration;
 /// The key context the window's shortcuts live in.
 const CONTEXT: &str = "Upcheck";
 
-actions!(upcheck, [CheckAgain, Back, PageUp, PageDown, ScrollTop, ScrollBottom, Quit]);
+actions!(upcheck, [CheckAgain, Back, LineUp, LineDown, PageUp, PageDown, ScrollTop, ScrollBottom, Quit]);
 
 // The two Lucide icons the window uses beyond gpui-kit's default set.
 gpui_kit::assets::icon_assets!(ExtraIcons, [Download, Clock]);
@@ -52,16 +54,7 @@ pub fn run() -> Result<(), String> {
         .unwrap_or((880.0, 700.0));
     gpui_kit::application().with_assets(Icons).run(move |cx: &mut App| {
         gpui_kit::init(cx);
-        cx.bind_keys([
-            KeyBinding::new("f5", CheckAgain, Some(CONTEXT)),
-            KeyBinding::new("ctrl-r", CheckAgain, Some(CONTEXT)),
-            KeyBinding::new("escape", Back, Some(CONTEXT)),
-            KeyBinding::new("pageup", PageUp, Some(CONTEXT)),
-            KeyBinding::new("pagedown", PageDown, Some(CONTEXT)),
-            KeyBinding::new("home", ScrollTop, Some(CONTEXT)),
-            KeyBinding::new("end", ScrollBottom, Some(CONTEXT)),
-            KeyBinding::new("ctrl-q", Quit, None),
-        ]);
+        bind_keys(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         // Closing the window ends the program.
         cx.on_window_closed(|cx, _| cx.quit()).detach();
@@ -80,6 +73,32 @@ pub fn run() -> Result<(), String> {
         .detach_and_log_err(cx);
     });
     Ok(())
+}
+
+/// The window's keyboard shortcuts.
+fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("f5", CheckAgain, Some(CONTEXT)),
+        KeyBinding::new("ctrl-r", CheckAgain, Some(CONTEXT)),
+        KeyBinding::new("escape", Back, Some(CONTEXT)),
+        KeyBinding::new("up", LineUp, Some(CONTEXT)),
+        KeyBinding::new("down", LineDown, Some(CONTEXT)),
+        KeyBinding::new("pageup", PageUp, Some(CONTEXT)),
+        KeyBinding::new("pagedown", PageDown, Some(CONTEXT)),
+        KeyBinding::new("home", ScrollTop, Some(CONTEXT)),
+        KeyBinding::new("end", ScrollBottom, Some(CONTEXT)),
+        KeyBinding::new("ctrl-q", Quit, None),
+    ]);
+}
+
+/// What a demo check finds: fake rows (minus ignored ones), or a config error for `=error`.
+fn demo_checked(mode: &str, ignore: &[String]) -> Result<Checked, String> {
+    if mode == "error" {
+        return Err("sources.toml line 12: expected `=` after key `github`".to_string());
+    }
+    let mut rows = demo::rows();
+    rows.retain(|r| !ignore.iter().any(|i| i.eq_ignore_ascii_case(&r.name)));
+    Ok(Checked { rows, ignored_icons: ignored_icons(ignore, &[]), ignore: ignore.to_vec(), tracked: demo::tracked() })
 }
 
 /// Follow the desktop's light or dark preference (the colour-scheme portal setting, which Plasma
@@ -212,12 +231,25 @@ pub struct Gui {
     watch: Option<Task<()>>,
     scroll: ScrollHandle,
     log_scroll: ScrollHandle,
+    /// Focus inside the activity bar (its button), so the keys scroll the log.
+    log_handle: FocusHandle,
+    /// Where each failed row was last drawn, so "Show log" can keep it in view.
+    row_bounds: std::rc::Rc<std::cell::RefCell<HashMap<String, Bounds<Pixels>>>>,
+    /// A failed row to scroll back into view, and frames to wait until the opened log is laid out.
+    reveal: Option<(String, u8)>,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Gui {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Gui {
+        let demo = std::env::var("UPCHECK_GUI_DEMO").ok().filter(|v| !v.is_empty() && v != "0");
+        let view = std::env::var("UPCHECK_GUI_VIEW").ok();
+        Self::build(demo, view.as_deref(), window, cx)
+    }
+
+    /// The window in demo mode `demo` (if any), opened on debug view `view` (if any).
+    fn build(demo: Option<String>, view: Option<&str>, window: &mut Window, cx: &mut Context<Self>) -> Gui {
         let (tx, rx) = async_channel::unbounded::<Msg>();
         // Work runs on plain threads (a check or an update can block for minutes); their
         // messages arrive here, on the window's thread.
@@ -254,7 +286,7 @@ impl Gui {
             log_open: false,
             log_focus: None,
             checked_at: None,
-            demo: std::env::var("UPCHECK_GUI_DEMO").ok().filter(|v| !v.is_empty() && v != "0"),
+            demo,
             view: Page::Updates,
             ignore: vec![],
             tracked: vec![],
@@ -267,13 +299,16 @@ impl Gui {
             watch: None,
             scroll: ScrollHandle::new(),
             log_scroll: ScrollHandle::new(),
+            log_handle: cx.focus_handle(),
+            row_bounds: Default::default(),
+            reveal: None,
             _tasks: vec![receiver],
             _subscriptions: subscriptions,
         };
         // Debug/screenshot: open on "Manage apps" (`manage`), with the form filled in (`add`) or showing an error (`add-error`).
-        match std::env::var("UPCHECK_GUI_VIEW").as_deref() {
-            Ok("manage") => gui.view = Page::Manage,
-            Ok(v @ ("add" | "add-error")) => {
+        match view {
+            Some("manage") => gui.view = Page::Manage,
+            Some(v @ ("add" | "add-error")) => {
                 gui.view = Page::Manage;
                 let f = Form::new(window, cx);
                 let set = |s: &Entity<InputState>, text: &str, window: &mut Window, cx: &mut Context<Self>| {
@@ -322,13 +357,7 @@ impl Gui {
             let result = if let Some(mode) = demo {
                 // `=checking` holds the checking state long enough to look at it.
                 std::thread::sleep(Duration::from_secs(if mode == "checking" { 600 } else { 2 }));
-                if mode == "error" {
-                    Err("sources.toml line 12: expected `=` after key `github`".to_string())
-                } else {
-                    let mut rows = demo::rows();
-                    rows.retain(|r| !demo_ignore.iter().any(|i| i.eq_ignore_ascii_case(&r.name)));
-                    Ok(Checked { rows, ignored_icons: ignored_icons(&demo_ignore, &[]), ignore: demo_ignore, tracked: demo::tracked() })
-                }
+                demo_checked(&mode, &demo_ignore)
             } else {
                 config::load().map(|cfg| {
                     let rows = crate::collect(&cfg, boxes);
@@ -347,7 +376,9 @@ impl Gui {
 
     /// Run background actions one after another, then check again.
     /// Items that need root (`admin`) run first, together, behind a single password prompt.
-    fn start_jobs(&mut self, items: Vec<Work>, cx: &mut Context<Self>) {
+    fn start_jobs(&mut self, items: Vec<Work>, window: &mut Window, cx: &mut Context<Self>) {
+        // The button that started this goes away; keep the keys working.
+        window.focus(&self.focus, cx);
         if !self.busy() {
             self.batch = (0, 0);
         }
@@ -421,10 +452,15 @@ impl Gui {
                         self.checked_at = Some(now());
                         if matches!(self.demo.as_deref(), Some("states" | "log")) && self.log.is_empty() {
                             demo::preset(&mut self.jobs, &mut self.log, &mut self.batch);
-                            // `=log` shows the log as "Show log" leaves it: open at the failure.
+                            // `=log` shows the window as "Show log" on the failed row leaves it.
                             if self.demo.as_deref() == Some("log") {
-                                let at = self.log.iter().position(|(k, _, _)| *k == LogKind::Failed);
-                                self.show_log(at);
+                                let failed = self.jobs.iter().find_map(|(n, j)| match j {
+                                    Job::Failed { log_at, .. } => Some((n.clone(), *log_at)),
+                                    _ => None,
+                                });
+                                if let Some((name, at)) = failed {
+                                    self.show_row_log(&name, at);
+                                }
                             }
                         }
                     }
@@ -450,7 +486,8 @@ impl Gui {
                 let log_at = self.log.len();
                 self.log.push((kind, now(), format!("{name} {word}")));
                 self.log.extend(output.lines().map(|l| (LogKind::Output, String::new(), l.to_string())));
-                if self.log_focus.is_none() {
+                // Follow new lines only while the log is open and not held at an entry by "Show log".
+                if self.log_open && self.log_focus.is_none() {
                     self.log_scroll.scroll_to_bottom();
                 }
                 let job = if ok { Job::Done } else { Job::Failed { reason: failure_reason(&output), log_at } };
@@ -470,7 +507,40 @@ impl Gui {
         self.jobs.values().any(Job::active)
     }
 
-    /// Open the activity log, at the entry starting at `at` when given.
+    /// "Show log" on a failed row: open the log at its entry, and keep the row in view.
+    fn show_row_log(&mut self, name: &str, at: usize) {
+        self.show_log(Some(at));
+        self.reveal = Some((name.to_string(), 2));
+    }
+
+    /// Scroll the list so a failed row is fully visible, once the opened log is laid out.
+    /// Called while drawing; asks for another frame until the row's place is known.
+    fn reveal_row(&mut self, window: &mut Window) {
+        let Some((name, frames)) = self.reveal.take() else { return };
+        if frames > 0 {
+            self.reveal = Some((name, frames - 1));
+            window.request_animation_frame();
+            return;
+        }
+        let Some(row) = self.row_bounds.borrow().get(&name).copied() else { return };
+        let view = self.scroll.bounds();
+        let mut y = self.scroll.offset().y;
+        if row.bottom() > view.bottom() {
+            y -= row.bottom() - view.bottom();
+        }
+        // The top wins when the row is taller than the list.
+        let top = row.top() + (y - self.scroll.offset().y);
+        if top < view.top() {
+            y += view.top() - top;
+        }
+        let y = y.clamp(-self.scroll.max_offset().y, px(0.));
+        if y != self.scroll.offset().y {
+            self.scroll.set_offset(point(px(0.), y));
+            window.request_animation_frame();
+        }
+    }
+
+    /// Open the activity log, at the entry starting at `at` when given, else at the end.
     fn show_log(&mut self, at: Option<usize>) {
         self.log_open = true;
         self.log_focus = at;
@@ -509,12 +579,12 @@ impl Gui {
     }
 
     /// Run a row's button: update in the background, open a terminal, or open a page.
-    fn act(&mut self, row: &Row, cx: &mut Context<Self>) {
+    fn act(&mut self, row: &Row, window: &mut Window, cx: &mut Context<Self>) {
         let name = row.name.clone();
         match row.action() {
             Action::Run(_) | Action::Admin(_) => {
                 if let Some(t) = task_for(row) {
-                    self.start_jobs(vec![t], cx);
+                    self.start_jobs(vec![t], window, cx);
                 }
             }
             Action::Terminal(cmd) => {
@@ -652,6 +722,24 @@ impl Gui {
         cx.notify();
     }
 
+    /// Switch page: back at the top, with the keys on the window (the pressed control is gone).
+    fn set_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if page == Page::Updates {
+            self.form = None;
+        }
+        self.view = page;
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Close the "Add app" form, keeping the keys working.
+    fn close_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.form = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
     fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let f = Form::new(window, cx);
         f.name.update(cx, |s, cx| s.focus(window, cx));
@@ -659,7 +747,7 @@ impl Gui {
         cx.notify();
     }
 
-    fn submit_form(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn submit_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let demo = self.demo.is_some();
         let Some(values) = self.form.as_ref().map(|f| f.values(cx)) else { return };
         cx.notify();
@@ -677,7 +765,7 @@ impl Gui {
         let result = text.and_then(|t| config::add_app(&t, &app)).and_then(|t| if demo { Ok(()) } else { config::save_text(&t) });
         match result {
             Ok(()) => {
-                self.form = None;
+                self.close_form(window, cx);
                 self.manage_note = Some((false, format!("Added {}. Checking it now.", app.name)));
                 if !demo {
                     self.config_mtime = config_mtime();
@@ -731,13 +819,61 @@ impl Gui {
         }
     }
 
-    /// Escape closes the form, then leaves "Manage apps" (not while typing in a field).
+    /// Escape leaves a text field first, then closes the form, then leaves "Manage apps".
     fn on_back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
-        if self.view == Page::Manage && !self.typing(window, cx) {
-            if self.form.take().is_none() {
-                self.view = Page::Updates;
-            }
+        if self.typing(window, cx) {
+            window.focus(&self.focus, cx);
             cx.notify();
+        } else if self.view == Page::Manage {
+            if self.form.is_some() {
+                self.close_form(window, cx);
+            } else {
+                self.set_page(Page::Updates, window, cx);
+            }
+        }
+    }
+
+    /// The activity log is on screen and open.
+    fn log_shown(&self) -> bool {
+        self.log_open && !self.log.is_empty()
+    }
+
+    /// Scroll the activity log by `dy` (positive scrolls down).
+    fn scroll_log(&mut self, dy: Pixels, cx: &mut Context<Self>) {
+        let max = self.log_scroll.max_offset().y;
+        let y = (self.log_scroll.offset().y - dy).clamp(-max, px(0.));
+        self.log_scroll.set_offset(point(px(0.), y));
+        // Scrolling by hand means following no particular entry.
+        if dy > px(0.) && y == -max {
+            self.log_focus = None;
+        }
+        cx.notify();
+    }
+
+    /// Up and Down scroll the open activity log, a line at a time.
+    fn on_line(&mut self, lines: f32, window: &mut Window, cx: &mut Context<Self>) {
+        if self.log_shown() && !self.typing(window, cx) {
+            self.scroll_log(px(40. * lines), cx);
+        } else {
+            cx.propagate();
+        }
+    }
+
+    fn on_line_up(&mut self, _: &LineUp, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_line(-1.0, window, cx);
+    }
+
+    fn on_line_down(&mut self, _: &LineDown, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_line(1.0, window, cx);
+    }
+
+    /// Page Up and Down scroll the log when the activity bar has focus, else the list.
+    fn on_page(&mut self, pages: f32, window: &mut Window, cx: &mut Context<Self>) {
+        if self.log_shown() && self.log_handle.contains_focused(window, cx) {
+            let page = self.log_scroll.bounds().size.height * 0.85;
+            self.scroll_log(page * pages, cx);
+        } else {
+            self.scroll_by(pages, cx);
         }
     }
 
@@ -749,12 +885,12 @@ impl Gui {
         cx.notify();
     }
 
-    fn on_page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
-        self.scroll_by(-1.0, cx);
+    fn on_page_up(&mut self, _: &PageUp, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_page(-1.0, window, cx);
     }
 
-    fn on_page_down(&mut self, _: &PageDown, _: &mut Window, cx: &mut Context<Self>) {
-        self.scroll_by(1.0, cx);
+    fn on_page_down(&mut self, _: &PageDown, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_page(1.0, window, cx);
     }
 
     fn on_top(&mut self, _: &ScrollTop, window: &mut Window, cx: &mut Context<Self>) {
