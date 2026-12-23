@@ -1,10 +1,14 @@
 //! Read an AppImage's name, version and update source without running it.
 //! An AppImage is an ELF stub plus a squashfs image, which `7z` can list and read.
 
-use crate::util::{have, run_bytes};
-use std::path::Path;
+use crate::util::{fnv1a, have, run_bytes, write_cache_atomic};
+use memchr::memmem;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct Info {
     pub name: Option<String>,
     pub version: Option<String>,
@@ -14,8 +18,75 @@ pub struct Info {
     pub github: Option<String>,
     /// The app ships electron-updater, so it updates itself.
     pub self_updates: bool,
-    /// Why the AppImage couldn't be read, if it couldn't.
+    /// Why the AppImage couldn't be read, if it couldn't. Never cached.
+    #[serde(skip)]
     pub error: Option<String>,
+}
+
+// ── Disk cache ────────────────────────────────────────────────────────────────
+// What 7z found in an AppImage, kept per file until its size or modified time changes,
+// so a later check reads one small JSON file instead of running 7z.
+
+/// One AppImage's cache file.
+#[derive(Default, Serialize, Deserialize)]
+struct Cached {
+    /// The AppImage's canonical path, so a hash collision can't hand back another file's answers.
+    path: PathBuf,
+    size: u64,
+    /// Modified time in nanoseconds since 1970, so a same-second replacement still counts as new.
+    modified: u64,
+    /// `None` until `inspect` has read the file; `contains` may have filled in its part first.
+    info: Option<Info>,
+    /// `contains` answers by `contains_key`.
+    contains: HashMap<String, Search>,
+}
+
+/// The file as it is now: canonical path, size and modified time.
+fn fingerprint(path: &Path) -> Option<(PathBuf, u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    Some((canonical, meta.len(), u64::try_from(modified).ok()?))
+}
+
+/// One cache file per AppImage path; a changed file overwrites it rather than adding another.
+fn cache_file(dir: &Path, canonical: &Path) -> PathBuf {
+    dir.join(format!("{:016x}.json", fnv1a(canonical.as_os_str().as_encoded_bytes())))
+}
+
+fn contains_key(inner: &str, version: &str, exact: bool) -> String {
+    format!("{inner}\0{version}\0{exact}")
+}
+
+/// Held while a cache file is read or rewritten, so two checks at once don't drop each other's answers.
+static CACHE_LOCK: Mutex<()> = Mutex::new(());
+
+/// The cache entry, if it describes the file as it is now (`print` from `fingerprint`).
+fn load(dir: &Path, print: &(PathBuf, u64, u64)) -> Option<Cached> {
+    let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let data = std::fs::read(cache_file(dir, &print.0)).ok()?;
+    let cached: Cached = serde_json::from_slice(&data).ok()?;
+    (cached.path == print.0 && cached.size == print.1 && cached.modified == print.2).then_some(cached)
+}
+
+/// Change the entry for the file as it was when it was read (`print`). An entry for an older
+/// version of the file is dropped. Best-effort: a cache that can't be written only costs speed.
+fn update(dir: &Path, print: &(PathBuf, u64, u64), change: impl FnOnce(&mut Cached)) {
+    let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let file = cache_file(dir, &print.0);
+    let mut cached = std::fs::read(&file)
+        .ok()
+        .and_then(|d| serde_json::from_slice::<Cached>(&d).ok())
+        .filter(|c| c.path == print.0 && c.size == print.1 && c.modified == print.2)
+        .unwrap_or_else(|| Cached { path: print.0.clone(), size: print.1, modified: print.2, ..Default::default() });
+    change(&mut cached);
+    if let Ok(json) = serde_json::to_vec(&cached) {
+        let _ = write_cache_atomic(&file, &json);
+    }
+}
+
+fn cache_dir() -> PathBuf {
+    crate::config::cache_dir().join("appimage")
 }
 
 fn read(path: &Path, inner: &str) -> Result<Vec<u8>, String> {
@@ -36,31 +107,105 @@ pub fn validate(path: &Path) -> Result<(), String> {
     if !have("7z") {
         return Err("7z isn't installed, so upcheck can't check the download".into());
     }
-    // A timeout or a 7z that won't start says nothing about the file; anything else means it's damaged.
-    let damaged = |e: String| if e.contains("took longer") || e.starts_with("could not start") { e } else { format!("the download is damaged: {e}") };
-    list(path).map_err(damaged).map_err(|e| if e.contains("took longer") { format!("checking the download: {e}") } else { e })?;
     let p = path.to_str().ok_or("path is not valid UTF-8")?;
-    // `run_raw` reports a timeout or a 7z that won't start itself.
-    match crate::util::run_raw(600, "7z", &["t", p]).map_err(|e| format!("checking the download: {e}"))? {
-        out if out.status.success() => Ok(()),
-        _ => Err("the download is damaged: its files don't read back whole".into()),
-    }
+    // One pass: `7z t` names the archive type it found (as `7z l` does) and reads every file back.
+    // A timeout or a 7z that won't start says nothing about the file; anything else means it's damaged.
+    let out = crate::util::run_raw(600, "7z", &["t", p]).map_err(|e| format!("checking the download: {e}"))?;
+    image_type_ok(&String::from_utf8_lossy(&out.stdout)).map_err(|e| format!("the download is damaged: {e}"))?;
+    if out.status.success() { Ok(()) } else { Err("the download is damaged: its files don't read back whole".into()) }
 }
 
 /// Does a file inside the AppImage contain `version` as a whole version string
 /// (so "0.31.0" doesn't match "10.31.0" or "0.31.01")? With `exact`, `version` is a build ID
 /// that must stand alone ("…-abc" doesn't match "…-abcd"). `Err` if the file can't be read.
-pub fn contains(path: &Path, inner: &str, version: &str, exact: bool) -> Result<bool, String> {
+/// Answers are cached on disk until the AppImage changes; errors aren't.
+/// What `contains` found: whether `inner` holds the version, and if not, a version shaped
+/// like it that it does hold (the installed one, e.g. "0.131.0+g4f9ec1e" for "0.132.0+g6db2b82").
+pub type Search = (bool, Option<String>);
+
+pub fn contains(path: &Path, inner: &str, version: &str, exact: bool) -> Result<Search, String> {
+    contains_in(&cache_dir(), path, inner, version, exact, scan)
+}
+
+fn contains_in(
+    dir: &Path,
+    path: &Path,
+    inner: &str,
+    version: &str,
+    exact: bool,
+    scan: impl FnOnce(&Path, &str, &str, bool) -> Result<Search, String>,
+) -> Result<Search, String> {
+    let inner = inner.trim_start_matches('/');
+    let key = contains_key(inner, version, exact);
+    let Some(print) = fingerprint(path) else { return scan(path, inner, version, exact) };
+    if let Some(hit) = load(dir, &print).and_then(|c| c.contains.get(&key).cloned()) {
+        return Ok(hit);
+    }
+    let found = scan(path, inner, version, exact)?;
+    update(dir, &print, |c| {
+        c.contains.insert(key, found.clone());
+    });
+    Ok(found)
+}
+
+/// Look inside the AppImage with 7z (no cache).
+fn scan(path: &Path, inner: &str, version: &str, exact: bool) -> Result<Search, String> {
     let listing = list(path)?;
     let files = entries(&listing);
-    let inner = inner.trim_start_matches('/');
     if !files.iter().any(|e| e.path == inner) {
         return Err(format!("{inner} not found in {}", path.display()));
     }
     // Follow symlinks (usr/bin/app -> ../lib/app/app) to the real file.
     let data = read_following(path, &files, inner).ok_or_else(|| format!("couldn't read {inner} in {}", path.display()))?;
     let needle = version.as_bytes();
-    Ok(if exact { contains_build(&data, needle) } else { contains_version(&data, needle) })
+    let found = if exact { contains_build(&data, needle) } else { contains_version(&data, needle) };
+    Ok((found, if found { None } else { like(&data, version) }))
+}
+
+/// The version in `data` shaped like `latest` ("<numbers>+<letters><hex>", e.g. "0.131.0+g4f9ec1e"),
+/// most often seen first. Only build-tagged versions: a bare "1.2.3" could be any library's.
+fn like(data: &[u8], latest: &str) -> Option<String> {
+    let (base, meta) = latest.split_once('+')?;
+    let lead_len = meta.find(|c: char| c.is_ascii_digit()).unwrap_or(meta.len());
+    let (lead, hash) = meta.split_at(lead_len);
+    let hex = |c: &u8| c.is_ascii_hexdigit() && !c.is_ascii_uppercase();
+    if base.is_empty() || !base.bytes().all(|c| c.is_ascii_digit() || c == b'.') || !hash.bytes().all(|c| hex(&c)) || hash.len() < 6 {
+        return None;
+    }
+    let dots = base.matches('.').count();
+    let needle = format!("+{lead}");
+    let mut seen: Vec<(String, usize)> = Vec::new();
+    for i in occurrences(data, needle.as_bytes()) {
+        // Back over the numbers, forward over the hash; neither may run into more text.
+        let start = data[..i].iter().rposition(|c| !(c.is_ascii_digit() || *c == b'.')).map_or(0, |j| j + 1);
+        let tail = i + needle.len();
+        let end = data[tail..].iter().position(|c| !hex(c)).map_or(data.len(), |j| tail + j);
+        let (b, h) = (&data[start..i], &data[tail..end]);
+        let clear = |c: Option<&u8>| !c.is_some_and(u8::is_ascii_alphanumeric);
+        let parts_ok = b.first().is_some_and(u8::is_ascii_digit) && b.split(|c| *c == b'.').all(|p| !p.is_empty());
+        if !parts_ok || b.iter().filter(|c| **c == b'.').count() != dots || h.len() < 6 || h.len() > 40 || !clear(data.get(end)) {
+            continue;
+        }
+        let v = format!("{}+{lead}{}", String::from_utf8_lossy(b), String::from_utf8_lossy(h));
+        match seen.iter_mut().find(|(s, _)| *s == v) {
+            Some((_, n)) => *n += 1,
+            None => seen.push((v, 1)),
+        }
+    }
+    // Most often seen; the first seen wins a tie.
+    seen.into_iter().rev().max_by_key(|(_, n)| *n).map(|(v, _)| v)
+}
+
+/// Every place `needle` starts in `data`, overlapping ones included (as a byte-by-byte scan
+/// would find them), using memchr's SIMD search. `needle` must not be empty.
+fn occurrences<'a>(data: &'a [u8], needle: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+    let finder = memmem::Finder::new(needle);
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let i = from + finder.find(data.get(from..)?)?;
+        from = i + 1;
+        Some(i)
+    })
 }
 
 /// A build ID as a whole token: no letter, digit or joined-on part right before or after it
@@ -71,10 +216,7 @@ fn contains_build(data: &[u8], needle: &[u8]) -> bool {
     }
     let word = |b: Option<&u8>| b.is_some_and(u8::is_ascii_alphanumeric);
     let joint = |b: Option<&u8>| b.is_some_and(|c| b"-_.+~".contains(c));
-    (0..=data.len() - needle.len()).any(|i| {
-        if &data[i..i + needle.len()] != needle {
-            return false;
-        }
+    occurrences(data, needle).any(|i| {
         let at = |j: Option<usize>| j.and_then(|j| data.get(j));
         let mut start = i;
         if matches!(at(i.checked_sub(1)), Some(b'v' | b'V')) && !word(at(i.checked_sub(2))) {
@@ -94,10 +236,7 @@ fn contains_version(data: &[u8], needle: &[u8]) -> bool {
         return false;
     }
     let digit = |b: Option<&u8>| b.is_some_and(u8::is_ascii_digit);
-    (0..=data.len() - needle.len()).any(|i| {
-        if &data[i..i + needle.len()] != needle {
-            return false;
-        }
+    occurrences(data, needle).any(|i| {
         let before = i.checked_sub(1).map(|j| &data[j]);
         let after = data.get(i + needle.len());
         let before_ok = !(digit(before) || (before == Some(&b'.') && digit(i.checked_sub(2).map(|j| &data[j]))));
@@ -241,7 +380,26 @@ fn desktop_fields(text: &str) -> (Option<String>, Option<String>) {
     (name, version)
 }
 
+/// Name, version and update source. Cached on disk until the AppImage changes;
+/// a failed read isn't cached, so it is tried again next time.
 pub fn inspect(path: &Path) -> Info {
+    inspect_in(&cache_dir(), path, read_info)
+}
+
+fn inspect_in(dir: &Path, path: &Path, read: impl FnOnce(&Path) -> Info) -> Info {
+    let Some(print) = fingerprint(path) else { return read(path) };
+    if let Some(info) = load(dir, &print).and_then(|c| c.info) {
+        return info;
+    }
+    let info = read(path);
+    if info.error.is_none() {
+        update(dir, &print, |c| c.info = Some(info.clone()));
+    }
+    info
+}
+
+/// Look inside the AppImage with 7z (no cache).
+fn read_info(path: &Path) -> Info {
     let mut info = Info::default();
     let listing = match list(path) {
         Ok(l) => l,
@@ -363,6 +521,81 @@ mod tests {
         assert!(!contains_build(b"2026.12.09-abc-2", b"2026.12.09-abc"));
         assert!(!contains_build(b"x2026.12.09-abc", b"2026.12.09-abc"));
         assert!(!contains_build(b"1-2026.12.09-abc", b"2026.12.09-abc"));
+    }
+
+    #[test]
+    fn finds_overlapping_matches() {
+        // A non-overlapping search would see only the first "vv" in "vvv", which fails the check.
+        assert!(contains_build(b"vvv", b"vv"));
+        assert_eq!(occurrences(b"aaaa", b"aa").collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(occurrences(b"abc", b"abcd").count(), 0);
+        // A later copy still counts when the first one is part of a longer version.
+        assert!(contains_version(b"10.31.0 and 0.31.0 ", b"0.31.0"));
+        assert!(contains_build(b"x2026.1-abc 2026.1-abc", b"2026.1-abc"));
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("upcheck-appimage-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn caches_inspections_until_the_file_changes() {
+        let dir = temp("inspect");
+        let cache = dir.join("cache");
+        let app = dir.join("App.AppImage");
+        std::fs::write(&app, b"v1").unwrap();
+        let found = || Info { name: Some("App".into()), version: Some("1.0".into()), github: Some("o/r".into()), ..Default::default() };
+        // A failed read isn't cached.
+        let failed = inspect_in(&cache, &app, |_| Info { error: Some("7z took longer than 60s".into()), ..Default::default() });
+        assert!(failed.error.is_some());
+        let first = inspect_in(&cache, &app, |_| found());
+        assert_eq!(first.version.as_deref(), Some("1.0"));
+        let again = inspect_in(&cache, &app, |_| panic!("read twice"));
+        assert_eq!((again.name.as_deref(), again.github.as_deref(), again.error), (Some("App"), Some("o/r"), None));
+        // A replaced file is read again, and overwrites its one cache file.
+        std::fs::write(&app, b"version two").unwrap();
+        let second = inspect_in(&cache, &app, |_| Info { version: Some("2.0".into()), ..Default::default() });
+        assert_eq!(second.version.as_deref(), Some("2.0"));
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn caches_contains_answers() {
+        let dir = temp("contains");
+        let cache = dir.join("cache");
+        let app = dir.join("App.AppImage");
+        std::fs::write(&app, b"v1").unwrap();
+        assert!(contains_in(&cache, &app, "x", "1.0", false, |_, _, _, _| Err("7z failed".into())).is_err());
+        assert_eq!(contains_in(&cache, &app, "/usr/bin/x", "1.0", false, |_, inner, _, _| Ok((inner == "usr/bin/x", None))), Ok((true, None)));
+        // Same question (the leading "/" doesn't matter): answered from the cache.
+        assert_eq!(contains_in(&cache, &app, "usr/bin/x", "1.0", false, |_, _, _, _| panic!("scanned twice")), Ok((true, None)));
+        // A different version or mode is a new question.
+        assert_eq!(contains_in(&cache, &app, "usr/bin/x", "1.0", true, |_, _, _, _| Ok((false, Some("0.9".into())))), Ok((false, Some("0.9".into()))));
+        assert_eq!(contains_in(&cache, &app, "usr/bin/x", "1.0", true, |_, _, _, _| panic!("scanned twice")), Ok((false, Some("0.9".into()))));
+        // `contains` filling the file first doesn't make `inspect` return an empty answer.
+        let info = inspect_in(&cache, &app, |_| Info { name: Some("App".into()), ..Default::default() });
+        assert_eq!(info.name.as_deref(), Some("App"));
+        // Both kinds of answer live side by side.
+        assert_eq!(contains_in(&cache, &app, "usr/bin/x", "1.0", false, |_, _, _, _| panic!("scanned twice")), Ok((true, None)));
+        assert_eq!(inspect_in(&cache, &app, |_| panic!("read twice")).name.as_deref(), Some("App"));
+        // A changed file forgets every answer.
+        std::fs::write(&app, b"version two").unwrap();
+        assert_eq!(contains_in(&cache, &app, "usr/bin/x", "1.0", false, |_, _, _, _| Ok((false, Some("0.9".into())))), Ok((false, Some("0.9".into()))));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn finds_the_installed_build_shaped_like_the_latest() {
+        let data = b"lib 0.103.17 x\0INFO Epic 0.131.0+g4f9ec1e \0v=0.131.0+g4f9ec1e;0.131.0+g4f9ec1ebinary\0";
+        assert_eq!(like(data, "0.132.0+g6db2b82").as_deref(), Some("0.131.0+g4f9ec1e"));
+        // A bare version could be anything's, and a different shape doesn't count.
+        assert_eq!(like(data, "0.132.0"), None);
+        assert_eq!(like(b"1.2+g4f9ec1e", "0.132.0+g6db2b82"), None);
+        assert_eq!(like(b"x0.131.0+g4f9ec1e", "0.132.0+g6db2b82").as_deref(), Some("0.131.0+g4f9ec1e"));
     }
 
     #[test]

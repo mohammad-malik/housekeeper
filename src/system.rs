@@ -8,109 +8,203 @@ use crate::util::{have, run, run_raw};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// Every installed Flatpak app, plus one row per installation for runtimes.
+/// Every installed Flatpak app, plus one row per installation for runtimes,
+/// and every installed app's version by ID (claimed ones too). The flag is true when both
+/// installations were listed, so an ID missing from the map really isn't installed.
 /// Apps whose remote is gone or disabled (installed from a .flatpak file) can't be
 /// updated by Flatpak; those are reported unless the config tracks them (`claimed`).
-pub fn flatpak(claimed: &HashSet<String>, ignore: &HashSet<String>) -> Vec<Row> {
+pub fn flatpak_with_installed(
+    claimed: &HashSet<String>,
+    ignore: &HashSet<String>,
+) -> (Vec<Row>, HashMap<String, Option<String>>, bool) {
     if !have("flatpak") {
-        return vec![];
+        return (vec![], HashMap::new(), false);
     }
-    let mut rows = vec![];
-    for scope in ["--user", "--system"] {
-        let label = &scope[2..];
-        let kind = format!("flatpak {label}");
-        let fail = |e: String| Row::error(format!("Flatpak ({label})"), kind.clone(), e);
-        let list = match run(30, "flatpak", &["list", "--app", scope, "--columns=application,name,version,origin,branch"]) {
-            Ok(s) => s,
-            Err(e) => {
-                rows.push(fail(e));
-                continue;
-            }
-        };
-        // Nothing at all installed this way (apps or runtimes): skip the scope.
-        if list.trim().is_empty() && run(30, "flatpak", &["list", scope, "--columns=application"]).is_ok_and(|l| l.trim().is_empty()) {
-            continue;
-        }
-        // Remotes Flatpak can pull from. Anything else (sideloaded bundles, deleted remotes) can't update.
-        let remotes = match run(30, "flatpak", &["remotes", scope, "--show-disabled", "--columns=name,url,options"]) {
-            Ok(s) => s,
-            Err(e) => {
-                rows.push(fail(e));
-                continue;
-            }
-        };
-        let live: HashSet<&str> = remotes
-            .lines()
-            .map(|l| l.split('\t').map(str::trim).collect::<Vec<_>>())
-            .filter(|c| c.len() >= 2 && !c[1].is_empty() && !c.get(2).is_some_and(|o| o.contains("disabled")))
-            .map(|c| c[0])
+    // Both installations at once; each runs its three commands at once too.
+    let scopes = std::thread::scope(|s| {
+        let handles: Vec<_> = ["--user", "--system"]
+            .into_iter()
+            .map(|scope| (scope, s.spawn(move || flatpak_scope(scope, claimed, ignore))))
             .collect();
-        // Apps and runtimes with updates, by (id, branch).
-        let updates = match run(120, "flatpak", &["remote-ls", "--updates", scope, "--columns=application,branch,version"]) {
-            Ok(s) => s,
-            Err(e) => {
-                rows.push(fail(e));
-                continue;
+        handles
+            .into_iter()
+            .map(|(scope, h)| {
+                h.join().unwrap_or_else(|_| {
+                    let label = &scope[2..];
+                    let row = Row::error(format!("Flatpak ({label})"), format!("flatpak {label}"), "check crashed");
+                    Scope { rows: vec![row], installed: vec![], listed: false }
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut rows = vec![];
+    let mut installed: HashMap<String, Option<String>> = HashMap::new();
+    let mut ok = true;
+    for scope in scopes {
+        rows.extend(scope.rows);
+        for (id, version) in scope.installed {
+            installed.entry(id).or_insert(version);
+        }
+        ok &= scope.listed;
+    }
+    (rows, installed, ok)
+}
+
+/// One Flatpak installation's rows and installed apps.
+struct Scope {
+    rows: Vec<Row>,
+    /// (ID, version) for every installed app.
+    installed: Vec<(String, Option<String>)>,
+    /// `flatpak list --app` worked, so `installed` is complete.
+    listed: bool,
+}
+
+fn flatpak_scope(scope: &str, claimed: &HashSet<String>, ignore: &HashSet<String>) -> Scope {
+    let label = &scope[2..];
+    let kind = format!("flatpak {label}");
+    let fail = |e: String| Row::error(format!("Flatpak ({label})"), kind.clone(), e);
+    let mut out = Scope { rows: vec![], installed: vec![], listed: false };
+    // The three lists don't depend on each other: run them together. `remote-ls` (network) is the slow one.
+    // Ask only for application + branch first: adding `version` forces flatpak to parse the full
+    // AppStream XML (~750 ms of CPU per scope) even when nothing needs updating.
+    let (list, remotes, updates) = std::thread::scope(|s| {
+        let remotes = s.spawn(|| run(30, "flatpak", &["remotes", scope, "--show-disabled", "--columns=name,url,options"]));
+        let updates = s.spawn(|| run(120, "flatpak", &["remote-ls", "--updates", scope, "--columns=application,branch"]));
+        let list = run(30, "flatpak", &["list", "--app", scope, "--columns=application,name,version,origin,branch"]);
+        let crashed = || Err("flatpak check crashed".to_string());
+        (list, remotes.join().unwrap_or_else(|_| crashed()), updates.join().unwrap_or_else(|_| crashed()))
+    });
+    // Errors are reported in the order the commands used to run in.
+    let list = match list {
+        Ok(s) => s,
+        Err(e) => {
+            out.rows.push(fail(e));
+            return out;
+        }
+    };
+    out.listed = true;
+    for line in list.lines() {
+        let c: Vec<&str> = line.split('\t').map(str::trim).collect();
+        if let [id, _, version, ..] = c[..] {
+            if !id.is_empty() {
+                out.installed.push((id.to_string(), (!version.is_empty()).then(|| version.to_string())));
             }
-        };
-        let mut latest: HashMap<(&str, &str), &str> = HashMap::new();
-        for l in updates.lines() {
+        }
+    }
+    // Nothing at all installed this way (apps or runtimes): skip the scope. The other two
+    // lists' errors don't matter then (they used to not run at all).
+    if list.trim().is_empty() && run(30, "flatpak", &["list", scope, "--columns=application"]).is_ok_and(|l| l.trim().is_empty()) {
+        return out;
+    }
+    // Remotes Flatpak can pull from. Anything else (sideloaded bundles, deleted remotes) can't update.
+    let remotes = match remotes {
+        Ok(s) => s,
+        Err(e) => {
+            out.rows.push(fail(e));
+            return out;
+        }
+    };
+    let live: HashSet<&str> = remotes
+        .lines()
+        .map(|l| l.split('\t').map(str::trim).collect::<Vec<_>>())
+        .filter(|c| c.len() >= 2 && !c[1].is_empty() && !c.get(2).is_some_and(|o| o.contains("disabled")))
+        .map(|c| c[0])
+        .collect();
+    // Apps and runtimes with updates, by (id, branch).
+    let updates = match updates {
+        Ok(s) => s,
+        Err(e) => {
+            out.rows.push(fail(e));
+            return out;
+        }
+    };
+    let mut latest: HashMap<(&str, &str), String> = HashMap::new();
+    for l in updates.lines() {
+        let c: Vec<&str> = l.split('\t').map(str::trim).collect();
+        if let [id, branch, ..] = &c[..] {
+            if !id.is_empty() {
+                latest.insert((*id, *branch), String::new());
+            }
+        }
+    }
+    // Parse app rows once so we know whether any visible app actually has an update.
+    let parsed_apps: Vec<[&str; 5]> = list
+        .lines()
+        .filter_map(|line| {
+            let c: Vec<&str> = line.split('\t').map(str::trim).collect();
+            let [id, name, version, origin, branch] = c[..] else { return None };
+            Some([id, name, version, origin, branch])
+        })
+        .collect();
+    let needs_versions = parsed_apps.iter().any(|&[id, name, _, origin, branch]| {
+        !claimed.contains(id)
+            && !ignore.contains(&id.to_lowercase())
+            && !ignore.contains(&name.to_lowercase())
+            && live.contains(origin)
+            && latest.contains_key(&(id, branch))
+    });
+    // Only pay the AppStream XML parse cost when an app update actually exists (runtimes only show counts).
+    let with_ver = if needs_versions {
+        run(30, "flatpak", &["remote-ls", "--updates", "--cached", "--app", scope, "--columns=application,branch,version"]).ok()
+    } else {
+        None
+    };
+    if let Some(with_ver) = &with_ver {
+        for l in with_ver.lines() {
             let c: Vec<&str> = l.split('\t').map(str::trim).collect();
-            if let [id, branch, rest @ ..] = &c[..] {
-                if !id.is_empty() {
-                    latest.insert((*id, *branch), rest.first().copied().unwrap_or(""));
+            if let [id, branch, ver, ..] = &c[..] {
+                if let Some(slot) = latest.get_mut(&(*id, *branch)) {
+                    *slot = (*ver).to_string();
                 }
             }
         }
-        let mut apps: HashSet<&str> = HashSet::new();
-        for line in list.lines() {
-            let c: Vec<&str> = line.split('\t').map(str::trim).collect();
-            let [id, name, version, origin, branch] = c[..] else { continue };
-            apps.insert(id);
-            if claimed.contains(id) || ignore.contains(&id.to_lowercase()) || ignore.contains(&name.to_lowercase()) {
-                continue;
-            }
-            let mut row = Row::new(name, kind.clone());
-            row.icon = crate::icons::flatpak(id, label == "user");
-            row.installed = Some(version.to_string()).filter(|v| !v.is_empty());
-            if !live.contains(origin) {
-                row.status = Status::NoSource;
-                row.note = Some(format!(
-                    "{id} came from a .flatpak file or a removed remote ({origin}), so nothing updates it. Add it to sources.toml."
-                ));
-            } else if let Some(new) = latest.get(&(id, branch)) {
-                row.status = Status::Update;
-                row.latest = Some(if new.is_empty() { "newer build".into() } else { new.to_string() });
-                row.fix = Some(format!("flatpak update {scope} -y {id}//{branch}"));
-            } else {
-                row.status = Status::UpToDate;
-                row.latest = row.installed.clone();
-            }
-            rows.push(row);
-        }
-        // Runtimes, extensions and drivers (such as the GL driver that must match the host).
-        let mut pending: Vec<(&str, &str)> = latest.keys().filter(|(id, _)| !apps.contains(id)).copied().collect();
-        pending.sort_unstable();
-        let mut runtimes: Vec<&str> = pending.iter().map(|(id, _)| *id).collect();
-        runtimes.dedup();
-        let mut row = Row::new(format!("Flatpak runtimes ({label})"), kind.clone());
-        if runtimes.is_empty() {
-            row.status = Status::UpToDate;
-            row.installed = Some("all current".into());
-        } else {
-            row.status = Status::Update;
-            // Count every branch that updates (the fix updates them all), not just the distinct names.
-            row.latest = Some(plural(pending.len(), "update"));
-            // Each pending branch, so the list matches the count.
-            let named: Vec<String> = pending.iter().map(|(id, branch)| format!("{id} {branch}")).collect();
-            row.note = Some(list_some(&named));
-            // Only these refs, so apps (including ignored ones) aren't updated along the way.
-            let refs: Vec<String> = pending.iter().map(|(id, branch)| format!("{id}//{branch}")).collect();
-            row.fix = Some(format!("flatpak update {scope} -y {}", refs.join(" ")));
-        }
-        rows.push(row);
     }
-    rows
+    let mut apps: HashSet<&str> = HashSet::new();
+    for [id, name, version, origin, branch] in parsed_apps {
+        apps.insert(id);
+        if claimed.contains(id) || ignore.contains(&id.to_lowercase()) || ignore.contains(&name.to_lowercase()) {
+            continue;
+        }
+        let mut row = Row::new(name, kind.clone());
+        row.icon = crate::icons::flatpak(id, label == "user");
+        row.installed = Some(version.to_string()).filter(|v| !v.is_empty());
+        if !live.contains(origin) {
+            row.status = Status::NoSource;
+            row.note = Some(format!(
+                "{id} came from a .flatpak file or a removed remote ({origin}), so nothing updates it. Add it to sources.toml."
+            ));
+        } else if let Some(new) = latest.get(&(id, branch)) {
+            row.status = Status::Update;
+            row.latest = Some(if new.is_empty() { "newer build".into() } else { new.clone() });
+            row.fix = Some(format!("flatpak update {scope} -y {id}//{branch}"));
+        } else {
+            row.status = Status::UpToDate;
+            row.latest = row.installed.clone();
+        }
+        out.rows.push(row);
+    }
+    // Runtimes, extensions and drivers (such as the GL driver that must match the host).
+    let mut pending: Vec<(&str, &str)> = latest.keys().filter(|(id, _)| !apps.contains(id)).copied().collect();
+    pending.sort_unstable();
+    let mut runtimes: Vec<&str> = pending.iter().map(|(id, _)| *id).collect();
+    runtimes.dedup();
+    let mut row = Row::new(format!("Flatpak runtimes ({label})"), kind.clone());
+    if runtimes.is_empty() {
+        row.status = Status::UpToDate;
+        row.installed = Some("all current".into());
+    } else {
+        row.status = Status::Update;
+        // Count every branch that updates (the fix updates them all), not just the distinct names.
+        row.latest = Some(plural(pending.len(), "update"));
+        // Each pending branch, so the list matches the count.
+        let named: Vec<String> = pending.iter().map(|(id, branch)| format!("{id} {branch}")).collect();
+        row.note = Some(list_some(&named));
+        // Only these refs, so apps (including ignored ones) aren't updated along the way.
+        let refs: Vec<String> = pending.iter().map(|(id, branch)| format!("{id}//{branch}")).collect();
+        row.fix = Some(format!("flatpak update {scope} -y {}", refs.join(" ")));
+    }
+    out.rows.push(row);
+    out
 }
 
 /// "a, b, c and 4 more".
@@ -120,29 +214,137 @@ fn list_some<S: AsRef<str>>(items: &[S]) -> String {
     format!("{}{more}", shown.join(", "))
 }
 
-/// The booted rpm-ostree / bootc system image (Bazzite, Silverblue, Kinoite...).
-pub fn rpm_ostree() -> Vec<Row> {
-    if !have("rpm-ostree") || !Path::new("/run/ostree-booted").exists() {
-        return vec![];
+/// What a pending (staged or finalized-for-next-boot) rpm-ostree deployment changes.
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct StagedState {
+    /// A new deployment is waiting for a restart.
+    pub pending: bool,
+    /// RPM package names already updated or switched to a repo in the pending deployment.
+    /// Only used when `staged_versions` couldn't be read.
+    pub staged_rpms: HashSet<String>,
+    /// Exact "version-release" of each package the pending deployment adds or changes
+    /// (from `rpm-ostree db diff`). `None` if the diff couldn't be read.
+    pub staged_versions: Option<HashMap<String, String>>,
+    /// Packages layered from a repo in the deployment the next rpm-ostree command starts from (the
+    /// pending one, else the running one): `rpm-ostree upgrade` updates them.
+    pub repo_rpms: HashSet<String>,
+}
+
+/// Package versions the pending deployment adds, upgrades or downgrades, from `rpm-ostree db diff`:
+/// "  chatgpt 26.1201.41126-1 -> 26.1204.51411-1" under Upgraded/Downgraded, a NEVRA under Added.
+fn parse_db_diff(text: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let mut section = "";
+    for line in text.lines() {
+        if !line.starts_with(' ') {
+            section = line.trim().trim_end_matches(':');
+            continue;
+        }
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match (section, words.as_slice()) {
+            ("Upgraded" | "Downgraded", [name, _, "->", new]) => {
+                out.insert(name.to_string(), new.to_string());
+            }
+            ("Added", [nevra]) => {
+                if let Some(name) = nevra_name(nevra) {
+                    let vr = &nevra[name.len() + 1..];
+                    let vr = vr.rsplit_once('.').map_or(vr, |(vr, _arch)| vr);
+                    out.insert(name.to_string(), vr.to_string());
+                }
+            }
+            _ => {}
+        }
     }
-    let os = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
-    let os_name = os
+    out
+}
+
+/// Extract the RPM package name from a NEVRA like "chatgpt-26.1201.41126-1.x86_64"
+/// or "warp-terminal-v0.2026.12.02.08.21.stable_02-1.x86_64".
+fn nevra_name(nevra: &str) -> Option<&str> {
+    let (nv, _rel) = nevra.rsplit_once('-')?;
+    let (name, _ver) = nv.rsplit_once('-')?;
+    (!name.is_empty()).then_some(name)
+}
+
+fn str_list<'a>(d: &'a serde_json::Value, key: &str) -> Vec<&'a str> {
+    d[key].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default()
+}
+
+/// Compare the booted and pending deployments to see which layered RPMs are already staged.
+fn staged_state_from(booted: Option<&serde_json::Value>, staged: Option<&serde_json::Value>) -> StagedState {
+    let repo_rpms: HashSet<String> =
+        staged.or(booted).map(|d| str_list(d, "requested-packages").into_iter().map(str::to_string).collect()).unwrap_or_default();
+    let Some(staged) = staged else {
+        return StagedState { repo_rpms, ..Default::default() };
+    };
+    let mut staged_rpms = HashSet::new();
+    let staged_req: HashSet<&str> = str_list(staged, "requested-packages").into_iter().collect();
+    let staged_local: Vec<&str> = str_list(staged, "requested-local-packages");
+    if let Some(booted) = booted {
+        let booted_req: HashSet<&str> = str_list(booted, "requested-packages").into_iter().collect();
+        let booted_local: HashSet<&str> = str_list(booted, "requested-local-packages").into_iter().collect();
+        let image_changed = staged["container-image-reference-digest"].as_str() != booted["container-image-reference-digest"].as_str()
+            || staged["base-checksum"].as_str() != booted["base-checksum"].as_str();
+        // Repo-layered packages newly added/switched from a local RPM, or upgraded alongside a new base image.
+        for pkg in &staged_req {
+            if !booted_req.contains(pkg) || image_changed {
+                staged_rpms.insert((*pkg).to_string());
+            }
+        }
+        // Local RPM files newly installed or replaced with a different NEVRA.
+        for nevra in &staged_local {
+            if !booted_local.contains(nevra) {
+                if let Some(name) = nevra_name(nevra) {
+                    staged_rpms.insert(name.to_string());
+                }
+            }
+        }
+    } else {
+        for pkg in staged_req {
+            staged_rpms.insert(pkg.to_string());
+        }
+        for nevra in staged_local {
+            if let Some(name) = nevra_name(nevra) {
+                staged_rpms.insert(name.to_string());
+            }
+        }
+    }
+    StagedState { pending: true, staged_rpms, repo_rpms, ..Default::default() }
+}
+
+/// The booted rpm-ostree / bootc system image (Bazzite, Silverblue, Kinoite...),
+/// plus what a pending deployment already has staged for the next restart,
+/// from one `rpm-ostree status`.
+pub fn rpm_ostree_with_pending() -> (Vec<Row>, StagedState) {
+    if !have("rpm-ostree") || !Path::new("/run/ostree-booted").exists() {
+        return (vec![], StagedState::default());
+    }
+    let os_name = crate::icons::os_release()
         .lines()
         .find_map(|l| l.strip_prefix("NAME="))
         .map(|n| n.trim_matches('"').to_string())
         .unwrap_or_else(|| "System".into());
     let name = format!("{os_name} system image");
-    let status = match run(30, "rpm-ostree", &["status", "--json"])
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).map_err(|e| format!("rpm-ostree status: {e}")))
-    {
+    let status = match ostree_status() {
         Ok(v) => v,
-        Err(e) => return vec![Row::error(name, "system", e)],
+        Err(e) => return (vec![Row::error(name, "system", e)], StagedState::default()),
     };
     let deployments = status["deployments"].as_array().cloned().unwrap_or_default();
-    let Some(booted) = deployments.iter().find(|d| d["booted"] == true).cloned() else {
-        return vec![Row::error(name, "system", "rpm-ostree reports no booted deployment")];
-    };
     let staged = pending(&deployments);
+    let booted = deployments.iter().find(|d| d["booted"] == true).cloned();
+    let state = full_state(booted.as_ref(), staged.as_ref());
+    let Some(booted) = booted else {
+        return (vec![Row::error(name, "system", "rpm-ostree reports no booted deployment")], state);
+    };
+    (vec![ostree_row(name, &booted, staged.as_ref())], state)
+}
+
+fn ostree_status() -> Result<serde_json::Value, String> {
+    run(30, "rpm-ostree", &["status", "--json"])
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).map_err(|e| format!("rpm-ostree status: {e}")))
+}
+
+fn ostree_row(name: String, booted: &serde_json::Value, staged: Option<&serde_json::Value>) -> Row {
     let version = |d: &serde_json::Value| d["version"].as_str().map(str::to_string);
     // Only the system image: Bazzite's `ujust update` also updates Flatpaks, Homebrew and containers,
     // which have their own rows.
@@ -151,32 +353,37 @@ pub fn rpm_ostree() -> Vec<Row> {
     // Image-based systems (Bazzite, Bluefin...): `rpm-ostree upgrade --check` misses new
     // images, so ask the registry directly and compare digests.
     if let Some(image) = booted["container-image-reference"].as_str().and_then(registry_image) {
-        if have("skopeo") {
-            let Some(digest) = booted["container-image-reference-digest"].as_str().filter(|d| !d.is_empty()) else {
-                return vec![Row::error(name, "system", "rpm-ostree doesn't list the running image's digest")];
-            };
-            let staged = staged.as_ref().map(|s| Image {
-                // A pending deployment without a digest (packages only) keeps the booted image.
-                digest: s["container-image-reference-digest"].as_str().unwrap_or(digest).to_string(),
-                version: version(s),
-            });
-            let booted = Image { digest: digest.to_string(), version: version(&booted) };
-            return vec![image_check(name, image, &booted, staged.as_ref(), fix)];
+        match booted["container-image-reference-digest"].as_str().filter(|d| !d.is_empty()) {
+            Some(digest) => {
+                let staged = staged.map(|s| Image {
+                    // A pending deployment without a digest (packages only) keeps the booted image.
+                    digest: s["container-image-reference-digest"].as_str().unwrap_or(digest).to_string(),
+                    version: version(s),
+                });
+                let booted = Image { digest: digest.to_string(), version: version(booted) };
+                if let Some(row) = image_check(&name, image, &booted, staged.as_ref(), fix) {
+                    return row;
+                }
+            }
+            // Without the running image's digest there is nothing to compare. skopeo used to be
+            // the only way to compare, so with it this stays an error; without it, ask rpm-ostree.
+            None if have("skopeo") => return Row::error(name, "system", "rpm-ostree doesn't list the running image's digest"),
+            None => {}
         }
     }
 
     let out = match run_raw(180, "rpm-ostree", &["upgrade", "--check"]) {
         Ok(o) => o,
-        Err(e) => return vec![Row::error(name, "system", e)],
+        Err(e) => return Row::error(name, "system", e),
     };
     let text = String::from_utf8_lossy(&out.stdout);
     let mut row = Row::new(name, "system");
-    row.installed = version(&booted);
+    row.installed = version(booted);
     // rpm-ostree exits 77 when there is nothing new.
     if out.status.code() == Some(77) || text.contains("No updates available") {
         row.status = Status::UpToDate;
         row.latest = row.installed.clone();
-        if let Some(s) = &staged {
+        if let Some(s) = staged {
             row.status = Status::Update;
             row.latest = version(s).or(Some("staged update".into()));
             row.fix = Some(restart_text(row.latest.as_deref()));
@@ -191,9 +398,9 @@ pub fn rpm_ostree() -> Vec<Row> {
         row.fix = Some(fix.into());
     } else {
         let err = String::from_utf8_lossy(&out.stderr);
-        return vec![Row::error(row.name, "system", err.trim().lines().last().unwrap_or("check failed").to_string())];
+        return Row::error(row.name, "system", err.trim().lines().last().unwrap_or("check failed").to_string());
     }
-    vec![row]
+    row
 }
 
 /// A new deployment the next boot will use: a staged one, or a finalized one listed first
@@ -233,15 +440,30 @@ fn registry_image(reference: &str) -> Option<&str> {
     rest.filter(|i| !i.is_empty())
 }
 
-/// Is a new system deployment waiting for a restart? Layered RPMs installed into it
-/// only show up in `rpm -q` after that restart.
-pub fn restart_pending() -> bool {
-    Path::new("/run/ostree-booted").exists()
-        && run(30, "rpm-ostree", &["status", "--json"])
-            .ok()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .and_then(|v| v["deployments"].as_array().map(|d| pending(d).is_some()))
-            .unwrap_or(false)
+/// What a pending system deployment has staged for the next restart (without running the
+/// registry check `rpm_ostree_with_pending` also runs).
+pub fn staged_state() -> StagedState {
+    if !Path::new("/run/ostree-booted").exists() {
+        return StagedState::default();
+    }
+    let Ok(v) = ostree_status() else {
+        return StagedState::default();
+    };
+    let Some(deployments) = v["deployments"].as_array() else {
+        return StagedState::default();
+    };
+    let staged = pending(deployments);
+    let booted = deployments.iter().find(|d| d["booted"] == true);
+    full_state(booted, staged.as_ref())
+}
+
+/// `staged_state_from`, plus the exact versions waiting for the next boot.
+fn full_state(booted: Option<&serde_json::Value>, staged: Option<&serde_json::Value>) -> StagedState {
+    let mut state = staged_state_from(booted, staged);
+    if state.pending {
+        state.staged_versions = run(30, "rpm-ostree", &["db", "diff"]).ok().map(|t| parse_db_diff(&t));
+    }
+    state
 }
 
 struct Image {
@@ -262,24 +484,37 @@ fn restart_text(version: Option<&str>) -> String {
     }
 }
 
-fn image_check(name: String, image: &str, booted: &Image, staged: Option<&Image>, fix: &str) -> Row {
-    let url = format!("docker://{image}");
-    let json = match run(90, "skopeo", &["inspect", "--no-tags", &url]) {
-        Ok(s) => s,
-        Err(e) => return Row::error(name, "system", e),
+/// Compare the registry's image with the running (and staged) one. Asks the registry over
+/// HTTP first, then `skopeo`. `None` when neither can be used, so the caller asks rpm-ostree.
+fn image_check(name: &str, image: &str, booted: &Image, staged: Option<&Image>, fix: &str) -> Option<Row> {
+    // An image already on this machine needs no version label: the booted row has its version,
+    // and a staged one only when rpm-ostree knows the staged version.
+    let mut skip = vec![booted.digest.as_str()];
+    if let Some(s) = staged.filter(|s| s.version.is_some()) {
+        skip.push(s.digest.as_str());
+    }
+    let (remote_digest, remote_version) = match upstream::oci_inspect(image, &skip) {
+        Ok(oci) => (oci.digest, oci.version),
+        Err(_) if have("skopeo") => match skopeo_inspect(image) {
+            Ok(found) => found,
+            Err(e) => return Some(Row::error(name, "system", e)),
+        },
+        Err(_) => return None,
     };
-    let v: serde_json::Value = match serde_json::from_str(&json) {
-        Ok(v) => v,
-        Err(e) => return Row::error(name, "system", format!("skopeo printed bad JSON: {e}")),
-    };
-    let Some(remote_digest) = v["Digest"].as_str().filter(|d| !d.is_empty()) else {
-        return Row::error(name, "system", format!("the registry gave no digest for {image}"));
-    };
-    let remote_version = v["Labels"]["org.opencontainers.image.version"].as_str().map(str::to_string);
     let mut row = Row::new(name, "system");
     row.installed = booted.version.clone();
-    image_status(&mut row, remote_digest, remote_version, booted, staged, fix);
-    row
+    image_status(&mut row, &remote_digest, remote_version, booted, staged, fix);
+    Some(row)
+}
+
+/// The registry's digest and version label for an image, from `skopeo`.
+fn skopeo_inspect(image: &str) -> Result<(String, Option<String>), String> {
+    let url = format!("docker://{image}");
+    let json = run(90, "skopeo", &["inspect", "--no-tags", &url])?;
+    let v: serde_json::Value = serde_json::from_str(&json).map_err(|e| format!("skopeo printed bad JSON: {e}"))?;
+    let digest = v["Digest"].as_str().filter(|d| !d.is_empty()).ok_or_else(|| format!("the registry gave no digest for {image}"))?;
+    let version = v["Labels"]["org.opencontainers.image.version"].as_str().map(str::to_string);
+    Ok((digest.to_string(), version))
 }
 
 fn image_status(row: &mut Row, remote: &str, remote_version: Option<String>, booted: &Image, staged: Option<&Image>, fix: &str) {
@@ -355,8 +590,9 @@ pub fn brew() -> Vec<Row> {
     rows
 }
 
-/// Pending package updates inside each Distrobox container. This starts stopped containers.
-pub fn distrobox() -> Vec<Row> {
+/// Pending package updates inside Distrobox containers: the running ones, or with `stopped`
+/// every one (which starts them).
+pub fn distrobox(stopped: bool) -> Vec<Row> {
     if !have("distrobox") {
         return vec![];
     }
@@ -367,8 +603,11 @@ pub fn distrobox() -> Vec<Row> {
     let boxes: Vec<String> = list
         .lines()
         .skip(1)
-        .filter_map(|l| l.split('|').nth(1).map(|n| n.trim().to_string()))
-        .filter(|n| !n.is_empty())
+        .filter_map(|l| {
+            let mut cols = l.split('|').skip(1).map(str::trim);
+            let (name, status) = (cols.next()?, cols.next().unwrap_or_default());
+            (!name.is_empty() && (stopped || status.starts_with("Up"))).then(|| name.to_string())
+        })
         .collect();
     std::thread::scope(|s| {
         let handles: Vec<_> = boxes.iter().map(|b| (b, s.spawn(move || distrobox_one(b)))).collect();
@@ -379,9 +618,11 @@ pub fn distrobox() -> Vec<Row> {
     })
 }
 
+/// Only reads package lists, over https: a repo whose list is signed with a key not yet accepted
+/// would otherwise stop to ask and be skipped. Installing still checks every package's signature.
 /// Prints a marker naming the package manager, so start-up chatter before it is ignored.
 const BOX_SCRIPT: &str = "\
-if command -v dnf >/dev/null 2>&1; then echo '@@upcheck dnf'; dnf -q check-update --refresh; s=$?; [ $s -eq 100 ] && s=0; exit $s; \
+if command -v dnf >/dev/null 2>&1; then echo '@@upcheck dnf'; dnf -q check-update --setopt=metadata_expire=3600 '--setopt=*.repo_gpgcheck=0' </dev/null; s=$?; [ $s -eq 100 ] && s=0; exit $s; \
 elif command -v apt >/dev/null 2>&1; then sudo -n apt-get update -qq --error-on=any >/dev/null 2>&1 || stale=1; echo '@@upcheck apt'; \
 [ -n \"$stale\" ] && echo '@@stale'; apt list --upgradable 2>/dev/null; \
 elif command -v checkupdates >/dev/null 2>&1; then echo '@@upcheck pacman'; checkupdates; s=$?; [ $s -eq 2 ] && s=0; exit $s; \
@@ -465,16 +706,21 @@ fn box_packages(text: &str) -> Result<Vec<String>, String> {
     Ok(pkgs)
 }
 
-/// AppImages in the scanned folders that the config doesn't already track.
-pub fn appimages(dirs: &[PathBuf], claimed: &HashSet<PathBuf>, ignore: &HashSet<String>) -> Vec<Row> {
+/// AppImages in the scanned folders, and those in `linked`, that the config doesn't already track.
+pub fn appimages(dirs: &[PathBuf], linked: Vec<PathBuf>, claimed: &HashSet<PathBuf>, ignore: &HashSet<String>) -> Vec<Row> {
+    let mut seen = HashSet::new();
     let files: Vec<PathBuf> = dirs
         .iter()
         .filter_map(|d| std::fs::read_dir(d).ok())
         .flatten()
         .flatten()
         .map(|e| e.path())
+        .chain(linked)
         .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("appimage")))
-        .filter(|p| !claimed.contains(&p.canonicalize().unwrap_or_else(|_| p.clone())))
+        .filter(|p| {
+            let real = p.canonicalize().unwrap_or_else(|_| p.clone());
+            !claimed.contains(&real) && seen.insert(real)
+        })
         .collect();
     if files.is_empty() {
         return vec![];
@@ -531,7 +777,7 @@ fn appimage_row(path: &Path) -> Row {
         row.status = Status::NoSource;
         return row;
     };
-    let (latest, page) = match upstream::github_latest(&repo) {
+    let (latest, _page) = match upstream::github_latest(&repo) {
         Ok(r) => r,
         Err(e) => {
             let mut row = Row::error(name, kind, e);
@@ -550,11 +796,16 @@ fn appimage_row(path: &Path) -> Row {
         }
     };
     if row.status == Status::Update {
-        let hint = if info.self_updates { "Open the app to let it update itself. If it doesn't, download: " } else { "Download: " };
-        row.fix(format!("{hint}{page}"))
+        // `upcheck get <file>` downloads the release's AppImage over this one.
+        row.fix(get_fix(path))
     } else {
         row
     }
+}
+
+/// The command that installs the newest release over this AppImage.
+fn get_fix(path: &Path) -> String {
+    format!("upcheck get {}", crate::util::shell_quote(&path.to_string_lossy()))
 }
 
 #[cfg(test)]
@@ -635,5 +886,61 @@ mod tests {
         assert!(box_packages("@@upcheck dnf\n").unwrap().is_empty());
         assert!(box_packages("@@upcheck none\n").is_err());
         assert!(box_packages("Error: container failed\n").is_err());
+    }
+
+    #[test]
+    fn reads_staged_versions() {
+        let diff = "ostree diff commit from: booted deployment (cb9b)\nostree diff commit to:   pending deployment (625a)\n\
+                    Upgraded:\n  chatgpt 26.1201.41126-1 -> 26.1204.51411-1\nAdded:\n  xkill-1.0.6-5.fc45.x86_64\nRemoved:\n  snapd-2.6-1.fc45.x86_64\n";
+        let v = parse_db_diff(diff);
+        assert_eq!(v.get("chatgpt").map(String::as_str), Some("26.1204.51411-1"));
+        assert_eq!(v.get("xkill").map(String::as_str), Some("1.0.6-5.fc45"));
+        assert!(!v.contains_key("snapd"), "a removed package isn't installed");
+    }
+
+    #[test]
+    fn detects_staged_rpms() {
+        assert_eq!(nevra_name("chatgpt-26.1201.41126-1.x86_64"), Some("chatgpt"));
+        assert_eq!(nevra_name("warp-terminal-v0.2026.12.02.08.21.stable_02-1.x86_64"), Some("warp-terminal"));
+        assert_eq!(nevra_name("plain"), None);
+
+        let booted = serde_json::json!({
+            "booted": true,
+            "container-image-reference-digest": "sha256:old",
+            "requested-packages": ["snapd", "xkill"],
+            "requested-local-packages": [
+                "chatgpt-26.1201.41126-1.x86_64",
+                "warp-terminal-v0.2026.12.02.08.21.stable_02-1.x86_64"
+            ]
+        });
+        let staged = serde_json::json!({
+            "staged": true,
+            "container-image-reference-digest": "sha256:new",
+            "requested-packages": ["chatgpt", "snapd", "xkill"],
+            "requested-local-packages": [
+                "warp-terminal-v0.2026.12.02.08.21.stable_02-1.x86_64"
+            ]
+        });
+        let st = staged_state_from(Some(&booted), Some(&staged));
+        assert!(st.pending);
+        assert!(st.staged_rpms.contains("chatgpt"), "switched from local to repo");
+        assert!(st.repo_rpms.contains("chatgpt"), "the next command starts from the pending deployment");
+        assert!(!staged_state_from(Some(&booted), None).repo_rpms.contains("chatgpt"), "still a local file");
+        assert!(!st.staged_rpms.contains("warp-terminal"), "unchanged local RPM is not staged");
+
+        // Local RPM replaced with a newer version file.
+        let staged_warp = serde_json::json!({
+            "staged": true,
+            "container-image-reference-digest": "sha256:old",
+            "requested-packages": ["snapd", "xkill"],
+            "requested-local-packages": [
+                "chatgpt-26.1201.41126-1.x86_64",
+                "warp-terminal-v0.2026.12.09.08.21.stable_01-1.x86_64"
+            ]
+        });
+        let st2 = staged_state_from(Some(&booted), Some(&staged_warp));
+        assert!(st2.staged_rpms.contains("warp-terminal"));
+        assert!(!st2.staged_rpms.contains("chatgpt"));
+        assert!(!st2.staged_rpms.contains("snapd"), "unchanged repo pkg on package-only staging");
     }
 }

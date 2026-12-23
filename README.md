@@ -5,7 +5,7 @@ One command that checks every app on this machine for updates.
     upcheck gui              # window with one-click update buttons
     upcheck                  # what needs updating
     upcheck --all            # plus every up-to-date app with its version
-    upcheck --distrobox      # also check inside Distrobox containers (starts them)
+    upcheck --distrobox      # also check inside stopped Distrobox containers (starts them)
     upcheck --json           # machine-readable
     upcheck get <name>       # download + install the latest release (apps with github + asset)
     upcheck mark <name> <v>  # record a version upcheck can't read
@@ -13,13 +13,34 @@ One command that checks every app on this machine for updates.
 
 Checked automatically: Flatpak apps and runtimes (user + system), the
 rpm-ostree system image (including an update already staged for the next
-restart), Homebrew, and AppImages in `~/Applications` (electron-updater info,
-version from the .desktop file, app.asar or file name).
+restart), Homebrew, and AppImages in the usual folders or with a menu entry
+(electron-updater info, version from the .desktop file, app.asar or file name).
+
+Also checked, when present: packages in running Distrobox containers, Podman
+container images, firmware (fwupd), Rust, global npm programs, Proton builds
+kept by ProtonPlus, and the apps in `catalog.toml` (Claude Code, Claude
+Desktop, Codex, OpenCode, OpenRGB, Android platform tools). An entry in
+sources.toml with the same name or path replaces the catalog's. Any other
+program in the home folder with a menu entry, or in `~/.local/bin`, is listed
+as having no update source, so nothing goes unnoticed. Scripts are left out.
+
+Two things get no one-click button: Secure Boot's blocked list (it can stop a
+custom boot loader from starting), and recreating a container after its new
+image is downloaded.
+
+The window opens on "Updates", which sorts them by next step: Ready, Updating,
+Restart, Done today. "Held back" lists what "Update all" leaves alone, and
+why. "All apps" and the categories show a table you can search, sort, filter
+and use from the keyboard; the keys are listed under it. Click an app for its
+details, where you can move it to another category or skip a version until the
+next one. A skipped version still shows in the terminal. "Restart" asks
+first. These choices are kept in `~/.local/state/upcheck/window.json`.
 
 The window shows each app's own icon: read out of the AppImage without
 running it (cached in `~/.cache/upcheck/icons`), Flatpak's exported icon,
-or the icon named by the app's .desktop file in your icon theme. Apps with
-no icon keep a coloured letter.
+or the icon named by the app's .desktop file in your icon theme. Set `icon`
+on an `[[app]]` entry (an icon name or a PNG or SVG file) if none of those
+finds it. Apps with no icon get their first letter.
 
 "Manage apps" in the window lists every app upcheck knows about. Untick one
 to add it to `ignore` in sources.toml; tick it to check it again. "Add app"
@@ -29,7 +50,7 @@ releases or a JSON file), checked by the same rules as a hand-written one.
 save. Changes keep the file's comments and layout.
 
 In the window, updates run in place. "Update all" runs every one it can,
-one after another. System updates (`rpm-ostree`) need no password on
+side by side unless they share a package manager. System updates (`rpm-ostree`) need no password on
 Bazzite; other `sudo` fixes run together after a single password prompt.
 Only `ujust` recipes open a terminal, since they can ask questions.
 

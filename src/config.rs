@@ -6,7 +6,7 @@ use crate::model::{Row, Status};
 use crate::upstream;
 use crate::util::{clean, expand, strip_v, xdg_dir};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -37,6 +37,13 @@ pub struct App {
     pub installed_rpm: Option<String>,
     pub installed_file: Option<String>,
     pub installed_version: Option<String>,
+    /// A link to the installed program whose target has the version in its path,
+    /// e.g. ~/.local/bin/claude -> ~/.local/share/claude/versions/2.1.355.
+    pub installed_link: Option<String>,
+    /// A command that prints the version, e.g. "~/.opencode/bin/opencode --version".
+    pub installed_cmd: Option<String>,
+    /// With `installed_file`: the version is the word after this text, not the whole file.
+    pub version_after: Option<String>,
     /// File inside the AppImage to search for the latest version string, for apps
     /// that don't state their version anywhere else, e.g. "usr/bin/EpicGamesLauncher".
     pub version_in: Option<String>,
@@ -46,6 +53,21 @@ pub struct App {
     pub asset: Option<String>,
     pub json_url: Option<String>,
     pub json_pointer: Option<String>,
+    /// A second source, newer than the main one but not to be installed yet (e.g. Discord's own
+    /// builds, ahead of the one DemoStore approves). When it is ahead, the row is flagged with
+    /// `ahead_note` and no update button.
+    pub ahead_json_url: Option<String>,
+    pub ahead_json_pointer: Option<String>,
+    pub ahead_note: Option<String>,
+    /// "host/owner/repo" on a Gitea or Forgejo site such as Codeberg.
+    pub gitea: Option<String>,
+    /// A page that holds only the version.
+    pub text_url: Option<String>,
+    /// The "Packages" file of an apt repository, and the package's name in it.
+    pub apt_repo: Option<String>,
+    pub apt_name: Option<String>,
+    /// A package in Google's Android SDK list, e.g. "platform-tools".
+    pub android_sdk: Option<String>,
     pub rpm_repo: Option<String>,
     pub rpm_name: Option<String>,
     /// Treat any difference as an update (for build IDs with hashes).
@@ -53,6 +75,8 @@ pub struct App {
     pub exact: bool,
     pub fix: Option<String>,
     pub note: Option<String>,
+    /// An icon name or image file, for an app whose own icon can't be found.
+    pub icon: Option<String>,
 }
 
 pub fn config_path() -> PathBuf {
@@ -80,7 +104,21 @@ pub fn load() -> Result<Config, String> {
         eprintln!("Created {}", path.display());
     }
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+    let mut cfg = parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    add_catalog(&mut cfg, parse(CATALOG).map_err(|e| format!("catalog.toml: {e}"))?.app);
+    Ok(cfg)
+}
+
+/// Apps upcheck knows by itself; see catalog.toml.
+const CATALOG: &str = include_str!("../catalog.toml");
+
+/// Add the known apps that are on this machine and that the user's file doesn't already track.
+fn add_catalog(cfg: &mut Config, known: Vec<App>) {
+    let names: HashSet<String> = cfg.app.iter().map(|a| a.name.to_lowercase()).collect();
+    let paths: HashSet<PathBuf> = cfg.app.iter().flat_map(App::paths).collect();
+    cfg.app.extend(
+        known.into_iter().filter(|a| !names.contains(&a.name.to_lowercase()) && a.is_here() && !a.paths().iter().any(|p| paths.contains(p))),
+    );
 }
 
 /// sources.toml as it is on disk, or the default one if there is none yet.
@@ -173,6 +211,10 @@ pub fn add_app(text: &str, app: &App) -> Result<String, String> {
         ("asset", app.asset.as_ref()),
         ("json_url", app.json_url.as_ref()),
         ("json_pointer", app.json_pointer.as_ref()),
+        ("ahead_json_url", app.ahead_json_url.as_ref()),
+        ("ahead_json_pointer", app.ahead_json_pointer.as_ref()),
+        ("ahead_note", app.ahead_note.as_ref()),
+        ("icon", app.icon.as_ref()),
         ("rpm_repo", app.rpm_repo.as_ref()),
         ("rpm_name", app.rpm_name.as_ref()),
         ("fix", app.fix.as_ref()),
@@ -209,14 +251,26 @@ pub(crate) fn parse(text: &str) -> Result<Config, String> {
             Some("an [[app]] has an empty name".to_string())
         } else if !seen.insert(n.to_lowercase()) {
             Some(format!("two apps are called \"{n}\""))
-        } else if [&app.github, &app.json_url, &app.rpm_repo].iter().filter(|s| s.is_some()).count() > 1 {
-            Some(format!("{n}: set only one of github, json_url and rpm_repo"))
+        } else if app.sources().iter().filter(|s| s.is_some()).count() > 1 {
+            Some(format!("{n}: set only one of github, gitea, json_url, text_url, apt_repo, android_sdk and rpm_repo"))
         } else if app.json_url.is_some() != app.json_pointer.is_some() {
             Some(format!("{n}: json_url and json_pointer go together"))
+        } else if app.ahead_json_url.is_some() != app.ahead_json_pointer.is_some() {
+            Some(format!("{n}: ahead_json_url and ahead_json_pointer go together"))
+        } else if app.ahead_note.is_some() && app.ahead_json_url.is_none() {
+            Some(format!("{n}: ahead_note needs ahead_json_url"))
+        } else if app.ahead_json_url.is_some() && !app.has_source() {
+            Some(format!("{n}: ahead_json_url needs a main source (github, json_url or rpm_repo)"))
         } else if app.rpm_repo.is_some() && app.rpm_name.is_none() && app.installed_rpm.is_none() {
             Some(format!("{n}: rpm_repo needs rpm_name or installed_rpm"))
-        } else if app.asset.is_some() && app.github.is_none() {
-            Some(format!("{n}: asset only works with github"))
+        } else if app.apt_repo.is_some() != app.apt_name.is_some() {
+            Some(format!("{n}: apt_repo and apt_name go together"))
+        } else if app.version_after.is_some() && app.installed_file.is_none() {
+            Some(format!("{n}: version_after only works with installed_file"))
+        } else if app.gitea.as_deref().is_some_and(|g| g.split('/').count() != 3 || g.split('/').any(|p| p.trim().is_empty()) || g.contains(':')) {
+            Some(format!("{n}: gitea should be \"host/owner/repo\", not a URL"))
+        } else if app.asset.is_some() && app.github.is_none() && app.gitea.is_none() {
+            Some(format!("{n}: asset only works with github or gitea"))
         } else if app.version_in.is_some() && app.installed_appimage.is_none() {
             Some(format!("{n}: version_in only works with installed_appimage"))
         } else if app.github.as_deref().is_some_and(|g| {
@@ -224,11 +278,11 @@ pub(crate) fn parse(text: &str) -> Result<Config, String> {
             parts.len() != 2 || parts.iter().any(|p| p.trim().is_empty() || p.contains(char::is_whitespace)) || g.contains(':')
         }) {
             Some(format!("{n}: github should be \"owner/repo\", not a URL"))
-        } else if app.json_pointer.as_deref().is_some_and(|p| !p.starts_with('/')) {
+        } else if [&app.json_pointer, &app.ahead_json_pointer].iter().any(|p| p.as_deref().is_some_and(|p| !p.starts_with('/'))) {
             Some(format!("{n}: json_pointer must start with /, e.g. \"/version\""))
-        } else if [&app.json_url, &app.rpm_repo].iter().any(|u| u.as_deref().is_some_and(|u| !u.starts_with("https://"))) {
-            Some(format!("{n}: json_url and rpm_repo must be https:// addresses"))
-        } else if [&app.installed_flatpak, &app.installed_appimage, &app.installed_rpm, &app.installed_file, &app.installed_version]
+        } else if [&app.json_url, &app.rpm_repo, &app.ahead_json_url, &app.text_url, &app.apt_repo].iter().any(|u| u.as_deref().is_some_and(|u| !u.starts_with("https://"))) {
+            Some(format!("{n}: json_url, ahead_json_url, text_url, apt_repo and rpm_repo must be https:// addresses"))
+        } else if [&app.installed_flatpak, &app.installed_appimage, &app.installed_rpm, &app.installed_file, &app.installed_version, &app.installed_link, &app.installed_cmd]
             .iter()
             .all(|k| k.is_none())
         {
@@ -241,11 +295,11 @@ pub(crate) fn parse(text: &str) -> Result<Config, String> {
             Some(format!("{n}: asset is empty"))
         } else if app.installed_version.as_deref().is_some_and(|v| v.trim().is_empty()) {
             Some(format!("{n}: installed_version is empty"))
-        } else if [&app.installed_appimage, &app.installed_file]
+        } else if [&app.installed_appimage, &app.installed_file, &app.installed_link, &app.installed_cmd]
             .iter()
             .any(|p| p.as_deref().is_some_and(|p| !p.starts_with('/') && !p.starts_with("~/")))
         {
-            Some(format!("{n}: installed_appimage and installed_file need a full path (starting with / or ~/)"))
+            Some(format!("{n}: installed_appimage, installed_file, installed_link and installed_cmd need a full path (starting with / or ~/)"))
         } else {
             None
         };
@@ -363,6 +417,65 @@ fn lookup(prog: &str, args: &[&str]) -> Result<Option<String>, String> {
     }
 }
 
+/// What is installed on this machine, read once for many apps instead of one lookup per app.
+/// A list that isn't `*_loaded` is unknown, and each app looks itself up as before.
+#[derive(Default)]
+pub struct LocalEnv {
+    pub flatpaks_loaded: bool,
+    /// Installed Flatpak app ID -> its version, if Flatpak states one.
+    pub flatpaks: HashMap<String, Option<String>>,
+    pub rpms_loaded: bool,
+    /// Installed RPM name -> (epoch, version, release) of each installed copy.
+    pub rpms: HashMap<String, Vec<(String, String, String)>>,
+}
+
+/// Ask RPM about many packages in one run. Returns the installed ones, and whether the answer
+/// can be trusted for every package asked about (`false`: look each one up on its own).
+pub fn batch_rpm_versions(pkgs: &[&str]) -> (HashMap<String, Vec<(String, String, String)>>, bool) {
+    if pkgs.is_empty() || !crate::util::have("rpm") {
+        return (HashMap::new(), true);
+    }
+    let mut args = vec!["-q", "--qf", "%{NAME}\t%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\n"];
+    args.extend_from_slice(pkgs);
+    let Ok(out) = crate::util::run_raw(20, "rpm", &args) else {
+        return (HashMap::new(), false);
+    };
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    parse_rpm_batch(pkgs, &stdout, &stderr, out.status.success())
+}
+
+/// Read `rpm -q` output for several packages. `rpm` exits non-zero when any one is missing,
+/// so only trust the answer when every package asked about is either listed or reported
+/// "not installed" and nothing else went wrong.
+fn parse_rpm_batch(
+    pkgs: &[&str],
+    stdout: &str,
+    stderr: &str,
+    success: bool,
+) -> (HashMap<String, Vec<(String, String, String)>>, bool) {
+    let mut map: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
+    let mut absent = HashSet::new();
+    for line in stdout.lines().chain(stderr.lines()) {
+        let line = line.trim_end_matches('\r');
+        let cols: Vec<&str> = line.split('\t').collect();
+        if let [name, epoch, ver, rel] = cols[..] {
+            if !name.is_empty() && !ver.is_empty() {
+                map.entry(name.to_string()).or_default().push((epoch.to_string(), ver.to_string(), rel.to_string()));
+                continue;
+            }
+        }
+        if let Some(name) = line.trim().strip_prefix("package ").and_then(|r| r.strip_suffix(" is not installed")) {
+            absent.insert(name.to_string());
+        } else if !success && !line.trim().is_empty() {
+            // Some other complaint: RPM itself had trouble.
+            return (HashMap::new(), false);
+        }
+    }
+    // A name RPM answered under another name (e.g. "glibc.x86_64") can't be matched up.
+    let complete = pkgs.iter().all(|p| map.contains_key(*p) || absent.contains(*p));
+    if complete { (map, true) } else { (HashMap::new(), false) }
+}
+
 impl App {
     /// The remembered version, if any. A file-tied entry only counts for that unchanged file.
     fn remembered(&self, state: &State, file: Option<&Path>) -> Option<String> {
@@ -377,49 +490,79 @@ impl App {
 
     /// Where the app is installed and which version, trying each `installed_*` key in order.
     fn presence(&self, state: &State) -> Option<Found> {
+        self.presence_with_env(state, &LocalEnv::default())
+    }
+
+    /// `presence`, using lists of installed Flatpaks and RPMs already read where there are some.
+    fn presence_with_env(&self, state: &State, env: &LocalEnv) -> Option<Found> {
         let failed = |kind, e: String| Some(Found { kind, error: Some(e), ..Default::default() });
         if let Some(v) = self.installed_version.as_deref().and_then(non_empty) {
             return Some(Found { kind: "app", version: Some(v), ..Default::default() });
         }
         if let Some(id) = &self.installed_flatpak {
-            match lookup("flatpak", &["info", id]) {
-                Ok(Some(info)) => {
-                    let v = info.lines().find_map(|l| l.trim().strip_prefix("Version:")).and_then(non_empty);
-                    let version = v.or_else(|| self.remembered(state, None));
+            if env.flatpaks_loaded {
+                if let Some(v) = env.flatpaks.get(id) {
+                    let version = v.clone().or_else(|| self.remembered(state, None));
                     return Some(Found { kind: "flatpak file", version, ..Default::default() });
                 }
-                Ok(None) => {}
-                Err(e) => return failed("flatpak file", e),
+            } else {
+                match lookup("flatpak", &["info", id]) {
+                    Ok(Some(info)) => {
+                        let v = info.lines().find_map(|l| l.trim().strip_prefix("Version:")).and_then(non_empty);
+                        let version = v.or_else(|| self.remembered(state, None));
+                        return Some(Found { kind: "flatpak file", version, ..Default::default() });
+                    }
+                    Ok(None) => {}
+                    Err(e) => return failed("flatpak file", e),
+                }
             }
         }
         if let Some(p) = &self.installed_appimage {
             let path = expand(p);
             if path.is_file() {
+                // An app that prints its version is asked, when the file itself doesn't state one.
+                if let Some(Ok(v)) = self.installed_cmd.as_deref().map(version_from_cmd) {
+                    return Some(Found { kind: "appimage", version: Some(v), ..Default::default() });
+                }
                 return Some(self.appimage_presence(state, path));
             }
         }
         if let Some(pkg) = &self.installed_rpm {
-            match lookup("rpm", &["-q", "--qf", "%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\n", pkg]) {
-                Ok(Some(out)) => {
-                    // Compared with an RPM repo: the full epoch:version-release. Otherwise just the version.
-                    let full = self.rpm_repo.is_some();
-                    let v = out
-                        .lines()
-                        .filter_map(|l| {
-                            let mut c = l.split('\t');
-                            let (e, v, r) = (c.next(), c.next()?, c.next());
-                            Some(if full { upstream::evr(e, v, r) } else { v.to_string() })
-                        })
-                        .max_by(|a, b| crate::util::rpm_compare(a, b));
+            // Compared with an RPM repo: the full epoch:version-release. Otherwise just the version.
+            let full = self.rpm_repo.is_some();
+            let pick = |e: Option<&str>, v: &str, r: Option<&str>| if full { upstream::evr(e, v, r) } else { v.to_string() };
+            let newest = |vs: Vec<String>| vs.into_iter().max_by(|a, b| crate::util::rpm_compare(a, b));
+            if env.rpms_loaded {
+                if let Some(copies) = env.rpms.get(pkg) {
+                    let v = newest(copies.iter().map(|(e, v, r)| pick(Some(e.as_str()), v, Some(r.as_str()))).collect());
                     return Some(Found { kind: "rpm", version: v, ..Default::default() });
                 }
-                Ok(None) => {}
-                Err(e) => return failed("rpm", e),
+            } else {
+                match lookup("rpm", &["-q", "--qf", "%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\n", pkg]) {
+                    Ok(Some(out)) => {
+                        let v = newest(
+                            out.lines()
+                                .filter_map(|l| {
+                                    let mut c = l.split('\t');
+                                    let (e, v, r) = (c.next(), c.next()?, c.next());
+                                    Some(pick(e, v, r))
+                                })
+                                .collect(),
+                        );
+                        return Some(Found { kind: "rpm", version: v, ..Default::default() });
+                    }
+                    Ok(None) => {}
+                    Err(e) => return failed("rpm", e),
+                }
             }
         }
         if let Some(p) = &self.installed_file {
             match std::fs::read_to_string(expand(p)) {
                 Ok(v) => {
+                    let v = match &self.version_after {
+                        Some(mark) => v.split_once(mark.as_str()).and_then(|(_, r)| r.split_whitespace().next()).unwrap_or_default().to_string(),
+                        None => v,
+                    };
                     let version = non_empty(&v).or_else(|| self.remembered(state, None));
                     return Some(Found { kind: "app", version, ..Default::default() });
                 }
@@ -427,7 +570,52 @@ impl App {
                 Err(e) => return failed("app", format!("{p}: {e}")),
             }
         }
+        if let Some(target) = self.installed_link.as_deref().and_then(|p| std::fs::canonicalize(expand(p)).ok()) {
+            let version = version_in_path(&target).or_else(|| self.remembered(state, None));
+            return Some(Found { kind: "app", version, ..Default::default() });
+        }
+        if let (Some(cmd), None) = (&self.installed_cmd, &self.installed_appimage) {
+            if cmd_program(cmd).is_file() {
+                return match version_from_cmd(cmd) {
+                    Ok(v) => Some(Found { kind: "app", version: Some(v), ..Default::default() }),
+                    Err(e) => failed("app", e),
+                };
+            }
+        }
         None
+    }
+
+    /// Every update source this app could have; at most one is set.
+    fn sources(&self) -> [&Option<String>; 7] {
+        [&self.github, &self.gitea, &self.json_url, &self.text_url, &self.apt_repo, &self.android_sdk, &self.rpm_repo]
+    }
+
+    /// The files this app is installed as, as far as its entry names them.
+    pub fn paths(&self) -> Vec<PathBuf> {
+        let plain = [&self.installed_appimage, &self.installed_file, &self.installed_link].into_iter().flatten().map(|p| expand(p));
+        plain
+            .chain(self.installed_cmd.as_deref().map(cmd_program))
+            .map(|p| p.canonicalize().unwrap_or(p))
+            .collect()
+    }
+
+    /// Is a catalog app on this machine, in the form its entry can read?
+    fn is_here(&self) -> bool {
+        match (&self.installed_link, &self.installed_cmd) {
+            (Some(l), _) => std::fs::canonicalize(expand(l)).is_ok_and(|t| version_in_path(&t).is_some()),
+            (_, Some(c)) => cmd_program(c).is_file(),
+            _ => self.paths().iter().any(|p| p.is_file()),
+        }
+    }
+
+    /// The newest release with its files, for sources `upcheck get` can download from.
+    pub fn release(&self) -> Result<upstream::Release, String> {
+        match (&self.github, &self.gitea, &self.apt_repo, &self.apt_name) {
+            (Some(repo), ..) => upstream::github(repo),
+            (_, Some(repo), ..) => upstream::gitea(repo),
+            (_, _, Some(url), Some(name)) => upstream::apt(url, name),
+            _ => Err("no release to download from".into()),
+        }
     }
 
     /// Version of a tracked AppImage, most trustworthy source first:
@@ -483,6 +671,16 @@ impl App {
             let (v, page) = upstream::github_latest(repo)?;
             return Ok((v, Some(page)));
         }
+        if self.gitea.is_some() || self.apt_repo.is_some() {
+            let r = self.release()?;
+            return Ok((r.version, Some(r.page).filter(|p| !p.is_empty())));
+        }
+        if let Some(url) = &self.text_url {
+            return Ok((upstream::text(url)?, None));
+        }
+        if let Some(package) = &self.android_sdk {
+            return Ok((upstream::android_sdk(package)?, None));
+        }
         if let (Some(url), Some(ptr)) = (&self.json_url, &self.json_pointer) {
             return Ok((upstream::json(url, ptr)?, None));
         }
@@ -496,7 +694,9 @@ impl App {
     /// saved, so the window offers the release page for them instead.
     pub fn can_get(&self) -> bool {
         let installable = |a: &String| [".appimage", ".flatpak"].iter().any(|e| a.to_lowercase().ends_with(e));
-        self.github.is_some() && self.asset.as_ref().is_some_and(installable)
+        // A .deb is unpacked beside the installed copy, and the link is moved to it.
+        (self.apt_repo.is_some() && self.installed_link.is_some())
+            || ((self.github.is_some() || self.gitea.is_some()) && self.asset.as_ref().is_some_and(installable))
     }
 
     /// The version upcheck would read for this app right now, without asking upstream
@@ -520,13 +720,65 @@ impl App {
     }
 
     pub fn check(&self, state: &State) -> Row {
-        self.check_with(state, || self.latest())
+        let row = self.check_with(state, || self.latest());
+        self.flag_ahead(row, self.ahead())
+    }
+
+    /// The `ahead_*` source's version, if it has one and it could be read.
+    fn ahead(&self) -> Option<String> {
+        let (url, ptr) = (self.ahead_json_url.as_ref()?, self.ahead_json_pointer.as_ref()?);
+        upstream::json(url, ptr).ok()
+    }
+
+    /// An up-to-date row whose `ahead` source is newer: show that version, with the note
+    /// and no fix, so it can't be installed by mistake but isn't missed either.
+    pub(crate) fn flag_ahead(&self, mut row: Row, ahead: Option<String>) -> Row {
+        let Some(ahead) = ahead else { return row };
+        let older = |v: &Option<String>| v.as_deref().is_some_and(|v| crate::util::compare(v, &ahead) == Some(std::cmp::Ordering::Less));
+        if row.status == Status::UpToDate && older(&row.installed) && older(&row.latest) {
+            row.status = Status::Update;
+            row.latest = Some(crate::util::shown(&ahead, self.exact));
+            row.fix = None;
+            row.note = Some(self.ahead_note.clone().unwrap_or_else(|| "A newer version is out, but not the recommended one yet.".into()));
+        }
+        row
+    }
+
+    fn has_source(&self) -> bool {
+        self.sources().iter().any(|s| s.is_some())
     }
 
     /// The check, with the latest version supplied by the caller (`get` already has it).
     pub fn check_with(&self, state: &State, latest: impl FnOnce() -> Result<(String, Option<String>), String>) -> Row {
-        let has_source = self.github.is_some() || self.json_url.is_some() || self.rpm_repo.is_some();
-        let found = self.presence(state);
+        self.finish_check(self.presence(state), latest)
+    }
+
+    /// The check, reading the installed version from `env` where it can. Looking at this machine
+    /// and asking upstream for the latest version run at the same time.
+    pub fn check_with_env(&self, state: &State, env: &LocalEnv) -> Row {
+        self.check_lazy(state, || env)
+    }
+
+    /// `check_with_env`, with `env` only fetched when this app looks at what is installed,
+    /// so a shared list can still be loading while upstream is asked.
+    pub fn check_lazy<'e>(&self, state: &State, env: impl FnOnce() -> &'e LocalEnv) -> Row {
+        if !self.has_source() {
+            return self.finish_check(self.presence_with_env(state, env()), || Err("no update source".into()));
+        }
+        let (found, latest, ahead) = std::thread::scope(|s| {
+            let latest = s.spawn(|| self.latest());
+            let ahead = self.ahead_json_url.is_some().then(|| s.spawn(|| self.ahead()));
+            let found = self.presence_with_env(state, env());
+            let latest = latest.join().unwrap_or_else(|_| Err("checking the latest version crashed".into()));
+            (found, latest, ahead.and_then(|h| h.join().ok().flatten()))
+        });
+        self.flag_ahead(self.finish_check(found, || latest), ahead)
+    }
+
+    /// Turn what was found on this machine and upstream into a row. `latest` is only
+    /// called when the app has an update source and was read without error.
+    fn finish_check(&self, found: Option<Found>, latest: impl FnOnce() -> Result<(String, Option<String>), String>) -> Row {
+        let has_source = self.has_source();
         let kind = found.as_ref().map_or(self.configured_kind(), |f| f.kind);
         let failed = |e: String, installed: Option<String>| {
             let mut r = Row::error(&self.name, kind, e);
@@ -556,13 +808,15 @@ impl App {
         if let Some(f) = &mut found {
             if let (Some(file), Some(inner)) = (&f.search, &self.version_in) {
                 match appimage::contains(file, inner, &self.normalize(&latest), self.exact) {
-                    Ok(true) => f.version = Some(latest.clone()),
+                    Ok((true, _)) => f.version = Some(latest.clone()),
                     // Not the latest. A version from the file name or an old record is still worth
                     // comparing (it may be newer than upstream); one equal to the latest is contradicted.
-                    // Without one, upcheck only knows the build differs, not whether it's older.
-                    Ok(false) => {
+                    // Next best: a version inside the file shaped like the latest one.
+                    // Without either, upcheck only knows the build differs, not whether it's older.
+                    Ok((false, inside)) => {
                         let differs = |v: &String| !self.same_version(v, &latest);
-                        f.version = Some(f.version.take().filter(differs).unwrap_or_else(|| "different build".into()));
+                        let v = f.version.take().filter(differs).or_else(|| inside.filter(differs));
+                        f.version = Some(v.unwrap_or_else(|| "different build".into()));
                     }
                     Err(e) => return failed(format!("couldn't search {inner}: {e}"), f.version.clone()),
                 }
@@ -572,14 +826,14 @@ impl App {
         row = match found {
             None => {
                 row.status = Status::NotInstalled;
-                row.latest = Some(self.normalize(&latest));
+                row.latest = Some(crate::util::shown(&latest, self.exact));
                 row.fix = Some(if self.can_get() { get_cmd.clone() } else { page.clone().unwrap_or_default() })
                     .filter(|f| !f.is_empty());
                 row
             }
             Some(Found { version: None, .. }) => {
                 row.status = Status::Unknown;
-                row.latest = Some(self.normalize(&latest));
+                row.latest = Some(crate::util::shown(&latest, self.exact));
                 let mark = format!("`upcheck mark {} <version>`", shell_word(&self.name));
                 row.note = Some(if self.can_get() {
                     format!("installed version unknown. Run `{get_cmd}` once, or {mark}.")
@@ -611,6 +865,30 @@ impl App {
     }
 }
 
+/// The program an `installed_cmd` runs.
+fn cmd_program(cmd: &str) -> PathBuf {
+    expand(cmd.split_whitespace().next().unwrap_or_default())
+}
+
+/// Run an `installed_cmd` and take the first version it prints.
+fn version_from_cmd(cmd: &str) -> Result<String, String> {
+    let args: Vec<&str> = cmd.split_whitespace().skip(1).collect();
+    let out = crate::util::run(15, &cmd_program(cmd).to_string_lossy(), &args)?;
+    first_version(&out).ok_or_else(|| format!("`{cmd}` printed no version"))
+}
+
+/// The first word that is a dotted version: "OpenRGB 0.9+ (1.0rc2)" -> "0.9+".
+fn first_version(text: &str) -> Option<String> {
+    text.split_whitespace()
+        .map(|w| strip_v(w.trim_matches(['(', ')', ',', ';', ':'])))
+        .find(|w| w.starts_with(|c: char| c.is_ascii_digit()) && w.contains('.'))
+}
+
+/// The version in a path, looking from the file up: ".../claude-desktop-3.6556.2/usr/bin/x" -> "3.6556.2".
+fn version_in_path(path: &Path) -> Option<String> {
+    path.iter().rev().find_map(|c| appimage::version_in_name(&c.to_string_lossy()))
+}
+
 /// Quote a name for the shell if it needs it.
 pub fn shell_word(s: &str) -> String {
     let s = s.to_lowercase();
@@ -624,6 +902,70 @@ pub fn shell_word(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_apps_give_way_to_the_users_own() {
+        let known = parse(CATALOG).unwrap().app;
+        assert!(known.iter().all(App::has_source));
+        let dir = std::env::temp_dir().join(format!("upcheck-catalog-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("v/tool-1.2.3/bin")).unwrap();
+        std::fs::write(dir.join("v/tool-1.2.3/bin/tool"), "").unwrap();
+        let link = dir.join("tool");
+        let _ = std::os::unix::fs::symlink(dir.join("v/tool-1.2.3/bin/tool"), &link);
+        let app = |name: &str, link: &Path| App {
+            name: name.into(),
+            installed_link: Some(link.to_string_lossy().into_owned()),
+            github: Some("a/b".into()),
+            ..Default::default()
+        };
+        let mut cfg = Config::default();
+        add_catalog(&mut cfg, vec![app("Tool", &link), app("Gone", &dir.join("gone"))]);
+        assert_eq!(cfg.app.len(), 1, "only what is installed");
+        assert_eq!(cfg.app[0].detected_version(&State::new()), Some(Some("1.2.3".into())));
+        add_catalog(&mut cfg, vec![app("tool", &link), app("Same file", &link)]);
+        assert_eq!(cfg.app.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reads_versions_from_output_and_paths() {
+        assert_eq!(first_version("OpenRGB 0.9+ (1.0rc2), for controlling").as_deref(), Some("0.9+"));
+        assert_eq!(first_version("opencode v2.6.6\n").as_deref(), Some("2.6.6"));
+        assert_eq!(first_version("no version"), None);
+        let v = |p: &str| version_in_path(Path::new(p));
+        assert_eq!(v("/h/.codex/releases/0.179.0-x86_64-unknown-linux-musl/bin/codex").as_deref(), Some("0.179.0"));
+        assert_eq!(v("/h/claude/versions/2.1.355").as_deref(), Some("2.1.355"));
+        assert_eq!(v("/usr/bin/codex"), None);
+    }
+
+
+    #[test]
+    fn flags_a_newer_unapproved_version() {
+        let app = App {
+            name: "Nightly".into(),
+            json_url: Some("https://x/a.json".into()),
+            json_pointer: Some("/v".into()),
+            ahead_json_url: Some("https://x/b.json".into()),
+            ahead_json_pointer: Some("/v".into()),
+            ahead_note: Some("Wait for DemoStore.".into()),
+            ..Default::default()
+        };
+        let row = |installed: &str, latest: &str| Row::new("Nightly", "appimage").versions(installed, latest, false);
+        // Up to date with the main source, but the other one is ahead: flagged, with no button.
+        let r = app.flag_ahead(row("0.1.0.2498", "0.1.0.2498"), Some("2.0.101081".into()));
+        assert_eq!((r.status, r.latest.as_deref(), r.fix, r.note.as_deref()), (Status::Update, Some("2.0.101081"), None, Some("Wait for DemoStore.")));
+        // Not ahead, unreadable, or a real update from the main source: left alone.
+        assert_eq!(app.flag_ahead(row("2.0.1", "2.0.1"), Some("2.0.1".into())).status, Status::UpToDate);
+        assert_eq!(app.flag_ahead(row("2.0.1", "2.0.1"), None).status, Status::UpToDate);
+        let update = app.flag_ahead(row("1.0", "2.0").fix("run it"), Some("3.0".into()));
+        assert_eq!((update.latest.as_deref(), update.fix.as_deref()), (Some("2.0"), Some("run it")));
+        // Config rules.
+        let ok = "[[app]]\nname = \"A\"\ninstalled_version = \"1\"\njson_url = \"https://x\"\njson_pointer = \"/v\"\n";
+        assert!(parse(&format!("{ok}ahead_json_url = \"https://y\"\nahead_json_pointer = \"/v\"\nahead_note = \"n\"\n")).is_ok());
+        assert!(parse(&format!("{ok}ahead_json_url = \"https://y\"\n")).is_err());
+        assert!(parse(&format!("{ok}ahead_json_url = \"http://y\"\nahead_json_pointer = \"/v\"\n")).is_err());
+        assert!(parse(&format!("{ok}ahead_note = \"n\"\n")).is_err());
+    }
 
     #[test]
     fn reads_old_and_new_state() {
@@ -783,6 +1125,47 @@ mod tests {
         // Into a file with no apps yet.
         let first = add_app("ignore = []\n", &app).unwrap();
         assert_eq!(parse(&first).unwrap().app.len(), 1);
+    }
+
+    #[test]
+    fn reads_batched_rpm_output() {
+        let out = "bash\t0\t5.3.15\t2.fc45\npackage nosuchpkg is not installed\nkernel\t0\t6.1\t1\nkernel\t0\t6.2\t1\n";
+        let (map, ok) = parse_rpm_batch(&["bash", "nosuchpkg", "kernel"], out, "", false);
+        assert!(ok);
+        assert_eq!(map["bash"], vec![("0".into(), "5.3.15".into(), "2.fc45".into())]);
+        assert_eq!(map["kernel"].len(), 2);
+        assert!(!map.contains_key("nosuchpkg"));
+        // A name RPM answers under another name, or any other complaint: look each one up instead.
+        assert!(!parse_rpm_batch(&["glibc.x86_64"], "glibc\t0\t2.44\t2\n", "", true).1);
+        assert!(!parse_rpm_batch(&["bash"], "", "error: rpmdb open failed\n", false).1);
+        assert!(parse_rpm_batch(&["a"], "", "package a is not installed\n", false).1);
+        assert_eq!(batch_rpm_versions(&[]), (HashMap::new(), true));
+    }
+
+    #[test]
+    fn reads_versions_from_a_local_env() {
+        let mut env = LocalEnv { flatpaks_loaded: true, rpms_loaded: true, ..Default::default() };
+        env.flatpaks.insert("org.x.Fast".into(), Some("1.2".into()));
+        env.flatpaks.insert("org.x.NoVer".into(), None);
+        env.rpms.insert("warp".into(), vec![("0".into(), "1.0".into(), "1".into()), ("1".into(), "0.9".into(), "2".into())]);
+        let mut state = State::new();
+        state.insert("nover".into(), Recorded::Version("3.0".into()));
+        let found = |app: App| app.presence_with_env(&state, &env).map(|f| (f.kind, f.version));
+        let fp = |name: &str, id: &str| App { name: name.into(), installed_flatpak: Some(id.into()), ..Default::default() };
+        assert_eq!(found(fp("Fast", "org.x.Fast")), Some(("flatpak file", Some("1.2".into()))));
+        assert_eq!(found(fp("NoVer", "org.x.NoVer")), Some(("flatpak file", Some("3.0".into()))));
+        // Not in the list: not installed, and the next installed_* key is tried.
+        let next = App { installed_version: None, installed_file: Some("/nonexistent/upcheck-v".into()), ..fp("Gone", "org.x.Gone") };
+        assert!(found(next).is_none());
+        let rpm = |repo: Option<&str>| App { name: "Warp".into(), installed_rpm: Some("warp".into()), rpm_repo: repo.map(Into::into), rpm_name: Some("warp".into()), ..Default::default() };
+        assert_eq!(found(rpm(None)), Some(("rpm", Some("1.0".into()))));
+        assert_eq!(found(rpm(Some("https://x"))), Some(("rpm", Some("1:0.9-2".into()))));
+        let missing = App { installed_rpm: Some("nope".into()), ..rpm(None) };
+        assert!(found(missing).is_none());
+        // With a local env, the check gives the same answer as without one.
+        let app = App { name: "A".into(), installed_version: Some("1.0".into()), ..Default::default() };
+        let (a, b) = (app.check_with_env(&state, &env), app.check(&state));
+        assert_eq!((a.status, a.installed, a.note), (b.status, b.installed, b.note));
     }
 
     #[test]

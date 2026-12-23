@@ -24,7 +24,7 @@ pub struct Checked {
 }
 
 /// One `[[app]]` entry in sources.toml.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Tracked {
     pub name: String,
     pub kind: String,
@@ -32,6 +32,66 @@ pub struct Tracked {
     pub flatpak: Option<String>,
     /// Only looked up when the app is ignored (otherwise its row has it).
     pub icon: Option<PathBuf>,
+}
+
+/// What the window showed at its last finished check, kept on disk so the next start
+/// draws the list at once while a fresh check runs.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct GuiCache {
+    pub rows: Vec<Row>,
+    pub ignore: Vec<String>,
+    pub tracked: Vec<Tracked>,
+    pub ignored_icons: Vec<(String, PathBuf)>,
+    pub checked_at: Option<String>,
+}
+
+fn gui_cache_path() -> PathBuf {
+    config::cache_dir().join("gui-cache.json")
+}
+
+/// The list from the last run, if there is one that still reads.
+/// A missing, damaged or older-format file just means a cold start.
+pub fn load_gui_cache() -> Option<GuiCache> {
+    let bytes = std::fs::read(gui_cache_path()).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Keep the list for the next start. Best effort: a cache that can't be written costs only speed.
+pub fn save_gui_cache(cache: &GuiCache) {
+    if let Ok(bytes) = serde_json::to_vec(cache) {
+        let _ = crate::util::write_cache_atomic(&gui_cache_path(), &bytes);
+    }
+}
+
+/// Which updates may run at the same time. Updates in the same lane share a lock (a Flatpak
+/// installation, rpm-ostree, Homebrew), so they run one after another; lanes run side by side.
+/// Each `upcheck get` download is a lane of its own: it locks per app.
+pub fn job_domain(cmd: &str) -> String {
+    // First: `with_self` turns `upcheck get x` into `'<path to upcheck>' get x`, and that path
+    // could hold any word below.
+    if cmd.contains(" get ") {
+        return format!("get:{cmd}");
+    }
+    if cmd.contains("flatpak update --user") {
+        "flatpak-user".into()
+    } else if cmd.contains("flatpak update --system") {
+        "flatpak-system".into()
+    } else if cmd.contains("flatpak") {
+        "flatpak".into()
+    } else if cmd.contains("rpm-ostree") {
+        "rpm-ostree".into()
+    } else if cmd.contains("brew ") {
+        "brew".into()
+    } else if cmd.contains("distrobox ") {
+        "distrobox".into()
+    } else {
+        format!("other:{cmd}")
+    }
+}
+
+/// Rows in the order a check returns them: by status, then name (any case).
+pub fn sort_rows(rows: &mut [Row]) {
+    rows.sort_by_cached_key(|r| (r.status, r.name.to_lowercase()));
 }
 
 /// One line of the "Manage apps" list.
@@ -48,7 +108,177 @@ pub struct Entry {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Page {
     Updates,
+    All,
+    /// A position in `category::ALL`.
+    Category(usize),
+    Activity,
     Manage,
+}
+
+/// Where an app stands: which step of the home page it sits in, and its "Next step" in the table.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Stage {
+    /// Has something to press: update, retry, open a page.
+    Ready,
+    Running,
+    /// Downloaded; a restart finishes it.
+    Restart,
+    /// Updated today.
+    Done,
+    /// A newer version is out, but not to be installed yet.
+    Waiting,
+    /// An update only the user should decide on (Secure Boot's list).
+    Choice,
+    /// upcheck can't compare versions.
+    Manual,
+    /// This check failed.
+    Broken,
+    UpToDate,
+    Missing,
+    Skipped,
+}
+
+impl Stage {
+    pub fn held(self) -> bool {
+        matches!(self, Stage::Waiting | Stage::Choice | Stage::Manual | Stage::Broken)
+    }
+
+    /// Counts as an update still to come.
+    pub fn pending(self) -> bool {
+        matches!(self, Stage::Ready | Stage::Running | Stage::Restart | Stage::Waiting | Stage::Choice)
+    }
+}
+
+/// `skipped` is the version the user skipped; `done_today` says its update ran here today.
+pub fn stage_of(row: &Row, act: &Action, job: Option<&Job>, skipped: Option<&str>, done_today: bool) -> Stage {
+    match job {
+        Some(Job::Queued | Job::Running) => return Stage::Running,
+        Some(Job::Done) => return Stage::Done,
+        _ => {}
+    }
+    match row.status {
+        Status::Update if row.needs_restart() => Stage::Restart,
+        Status::Update if skipped.is_some() && skipped == row.latest.as_deref() => Stage::Skipped,
+        Status::Update if *act != Action::None => Stage::Ready,
+        Status::Update if row.fix.is_some() => Stage::Choice,
+        Status::Update if row.note.is_some() => Stage::Waiting,
+        Status::Update | Status::Unknown | Status::NoSource => Stage::Manual,
+        Status::Error => Stage::Broken,
+        Status::NotInstalled => Stage::Missing,
+        Status::UpToDate if row.partial => Stage::Broken,
+        Status::UpToDate if done_today => Stage::Done,
+        Status::UpToDate => Stage::UpToDate,
+    }
+}
+
+/// The status buttons above the table.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Filter {
+    All,
+    Updates,
+    Restart,
+    You,
+    UpToDate,
+}
+
+impl Filter {
+    pub const EACH: [(Filter, &'static str); 5] =
+        [(Filter::All, "All"), (Filter::Updates, "Updates"), (Filter::Restart, "Needs restart"), (Filter::You, "Needs you"), (Filter::UpToDate, "Up to date")];
+
+    pub fn fits(self, s: Stage) -> bool {
+        match self {
+            Filter::All => true,
+            Filter::Updates => s.pending(),
+            Filter::Restart => s == Stage::Restart,
+            Filter::You => matches!(s, Stage::Choice | Stage::Manual | Stage::Broken),
+            Filter::UpToDate => matches!(s, Stage::UpToDate | Stage::Done),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Sort {
+    Name,
+    Category,
+    Source,
+    Installed,
+    Next,
+}
+
+/// The user's choices the window keeps between starts, apart from sources.toml.
+#[derive(serde::Serialize, serde::Deserialize, Default, Clone)]
+#[serde(default)]
+pub struct Saved {
+    /// App name to the version the user skipped.
+    pub skipped: std::collections::BTreeMap<String, String>,
+    /// App name to the category the user picked.
+    pub categories: std::collections::BTreeMap<String, String>,
+    /// (name, day) of updates that ran here; only today's are kept.
+    pub done: Vec<(String, String)>,
+}
+
+fn saved_path() -> PathBuf {
+    crate::util::xdg_dir("XDG_STATE_HOME", "~/.local/state").join("upcheck/window.json")
+}
+
+pub fn load_saved() -> Saved {
+    std::fs::read(saved_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+pub fn save_saved(s: &Saved) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(s).map_err(|e| e.to_string())?;
+    crate::util::write_cache_atomic(&saved_path(), &bytes).map_err(|e| format!("{}: {e}", saved_path().display()))
+}
+
+/// Today as YYYY-MM-DD, local time.
+pub fn today() -> String {
+    jiff::Zoned::now().date().to_string()
+}
+
+/// The first web address in a row's note or fix text.
+pub fn link_in(row: &Row) -> Option<String> {
+    [row.fix.as_deref(), row.note.as_deref()]
+        .into_iter()
+        .flatten()
+        .flat_map(str::split_whitespace)
+        .find_map(|w| w.find("https://").map(|i| w[i..].trim_end_matches(['.', ',', ')', ';']).to_string()))
+}
+
+/// Two versions for "installed → new": the installed one, the start both share, and what changed.
+/// Long ones are cut at the end, but never so far that the change itself is hidden.
+pub fn version_parts(a: &str, b: &str, max: usize) -> (String, String, String) {
+    let same = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
+    let cut = b.chars().take(same).collect::<Vec<_>>().iter().rposition(|c| matches!(c, '.' | '-' | '+' | '_' | '~')).map_or(0, |i| i + 1);
+    let (prefix, changed): (String, String) = (b.chars().take(cut).collect(), b.chars().skip(cut).collect());
+    if b.chars().count() <= max {
+        return (elide(a, max), prefix, changed);
+    }
+    if cut + 6 <= max {
+        return (elide(a, max), prefix, elide(&changed, max - cut));
+    }
+    // The shared start alone fills the room: drop it from both.
+    let old: String = a.chars().skip(cut).collect();
+    (format!("…{}", elide(&old, max - 1)), "…".into(), elide(&changed, max - 1))
+}
+
+/// Where an app came from, in a word or two.
+pub fn source_label(kind: &str) -> &'static str {
+    let first = kind.split([' ', ',']).next().unwrap_or("");
+    match first.to_ascii_lowercase().as_str() {
+        "flatpak" => "Flatpak",
+        "appimage" => "AppImage",
+        "brew" => "Homebrew",
+        "rpm" => "System package",
+        "system" => "System image",
+        "firmware" => "Firmware",
+        "distrobox" => "Distrobox",
+        "container" => "Container",
+        "rustup" => "Rustup",
+        "npm" => "npm",
+        "proton" => "Steam tool",
+        "upcheck" => "upcheck",
+        _ => "Direct download",
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -156,6 +386,30 @@ pub enum LogKind {
     Output,
 }
 
+/// Format log entries (or a slice covering one entry) as plain text for the clipboard.
+pub fn format_log(entries: &[(LogKind, String, String)]) -> String {
+    let mut out = String::new();
+    for (kind, time, line) in entries {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        match kind {
+            LogKind::Done | LogKind::Failed => {
+                if !time.is_empty() {
+                    out.push_str(time);
+                    out.push_str("  ");
+                }
+                out.push_str(line);
+            }
+            LogKind::Output => {
+                out.push_str("  ");
+                out.push_str(line);
+            }
+        }
+    }
+    out
+}
+
 /// What the window keeps from a check, with sources.toml's ignore list and `[[app]]` entries.
 pub fn snapshot(cfg: &config::Config, rows: Vec<Row>) -> Checked {
     let off = |n: &str| cfg.ignore.iter().any(|i| i.trim().eq_ignore_ascii_case(n.trim()));
@@ -244,26 +498,6 @@ pub fn open_in_editor(path: &Path) -> Result<&'static str, String> {
     Ok(if name == "xdg-open" { "your default editor" } else { name })
 }
 
-/// The letter tile's colour for an app with no icon (0xRRGGBB), by where it came from.
-pub fn kind_color(kind: &str) -> u32 {
-    let k = kind.to_lowercase();
-    if k.starts_with("flatpak") {
-        0x2f6fdb
-    } else if k.starts_with("appimage") {
-        0x7c4ddb
-    } else if k.starts_with("system") {
-        0x0d7d72
-    } else if k.starts_with("brew") {
-        0xb83fb0
-    } else if k.starts_with("rpm") {
-        0xc2523a
-    } else if k.starts_with("distrobox") {
-        0x4f7a1f
-    } else {
-        0x5a6675
-    }
-}
-
 /// "flatpak user" → "Flatpak · user", "appimage, may self-update" → "AppImage · updates itself when opened".
 pub fn kind_label(kind: &str) -> String {
     let (base, extra) = match kind.split_once(", ") {
@@ -304,26 +538,6 @@ pub fn is_count(row: &Row) -> bool {
     row.installed.is_none() && (latest.ends_with(" update") || latest.ends_with(" updates"))
 }
 
-/// Shorten two long versions so the part that changed stays visible:
-/// "2026.12.07.1821-8ccc24e8" / "2026.12.08.1245-89e405e2b" → "…07.1821-8ccc24e8" / "…08.1245-89e405e2b".
-pub fn short_pair(a: &str, b: &str, max: usize) -> (String, String) {
-    if a.chars().count() <= max && b.chars().count() <= max {
-        return (a.to_string(), b.to_string());
-    }
-    let (a, b) = strip_common(a, b);
-    (elide_middle(&a, max), elide_middle(&b, max))
-}
-
-/// Drop the start two versions share, cutting after a separator so no number is split.
-pub fn strip_common(a: &str, b: &str) -> (String, String) {
-    let common = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
-    let cut = a.chars().take(common).collect::<Vec<_>>().iter().rposition(|c| matches!(c, '.' | '-' | '+' | '_' | '~')).map(|i| i + 1).unwrap_or(0);
-    let trim = |s: &str| -> String {
-        if cut >= 4 { format!("…{}", s.chars().skip(cut).collect::<String>()) } else { s.to_string() }
-    };
-    (trim(a), trim(b))
-}
-
 /// The reason an update failed, in plain words. The full output stays in the log.
 pub fn failure_reason(output: &str) -> &'static str {
     let o = output.to_lowercase();
@@ -359,22 +573,6 @@ pub fn failure_reason(output: &str) -> &'static str {
     }
 }
 
-pub fn elide_middle(s: &str, max: usize) -> String {
-    let n = s.chars().count();
-    if n <= max {
-        return s.to_string();
-    }
-    let head = (max - 1) / 2;
-    let tail = max - 1 - head;
-    let h: String = s.chars().take(head).collect();
-    let t: String = s.chars().skip(n - tail).collect();
-    format!("{h}…{t}")
-}
-
-pub fn or_unknown(s: &str) -> &str {
-    if s.is_empty() { "unknown" } else { s }
-}
-
 pub fn elide(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
@@ -404,9 +602,26 @@ pub fn run_shell(cmd: &str) -> (bool, String) {
 /// Drop blank lines and curl's progress-bar lines.
 pub fn clean_output(text: &str) -> String {
     text.split(['\n', '\r'])
+        .map(last_frame)
         .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#') && !l.trim_end().ends_with('%'))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// A line without terminal codes. An animated line that redraws itself keeps only its last frame.
+fn last_frame(line: &str) -> String {
+    let mut out = String::new();
+    let mut parts = line.split("\x1b[");
+    out.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        // Parameters, then one letter that says what the code does: D, G, J and K redraw the line.
+        let end = part.find(|c: char| c.is_ascii_alphabetic());
+        if end.is_some_and(|i| matches!(part.as_bytes()[i], b'D' | b'G' | b'J' | b'K')) {
+            out.clear();
+        }
+        out.push_str(end.map_or("", |i| &part[i + 1..]));
+    }
+    out
 }
 
 pub const CANCELLED: &str = "The password prompt was cancelled, so nothing was changed.";
@@ -480,12 +695,9 @@ pub fn open_terminal(cmd: &str) -> Result<(), String> {
     Err(format!("no terminal app found. Run this yourself: {cmd}"))
 }
 
+/// The local time as HH:MM, worked out in-process (no `date` to start).
 pub fn now() -> String {
-    Command::new("date")
-        .arg("+%H:%M")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default()
+    jiff::Zoned::now().strftime("%H:%M").to_string()
 }
 
 pub fn plural(n: usize, word: &str) -> String {
@@ -502,11 +714,11 @@ pub enum ButtonKind {
     Open,
 }
 
-/// The button a row offers when no job is showing. `failed` makes it "Retry".
-pub fn button_view(row: &Row, failed: bool) -> Option<(ButtonKind, String)> {
+/// The button a row offers when no job is showing, given its action. `failed` makes it "Retry".
+pub fn button_for(row: &Row, act: &Action, failed: bool) -> Option<(ButtonKind, String)> {
     let install = row.status == Status::NotInstalled;
     let verb = if install { "Install" } else { "Update" };
-    match row.action() {
+    match act {
         Action::Run(_) | Action::Admin(_) if failed => Some((ButtonKind::Retry, "Retry".into())),
         Action::Run(_) | Action::Admin(_) => Some((if install { ButtonKind::Install } else { ButtonKind::Update }, verb.into())),
         Action::Terminal(_) => Some((ButtonKind::Terminal, format!("{verb} in terminal"))),
@@ -517,8 +729,8 @@ pub fn button_view(row: &Row, failed: bool) -> Option<(ButtonKind, String)> {
 
 /// The note shown under a row. Fix text with no button (e.g. "Restart to finish") is an
 /// instruction, so it shows as the note.
-pub fn row_note(row: &Row) -> Option<String> {
-    row.note.clone().or_else(|| row.fix.clone().filter(|_| matches!(row.action(), Action::None)))
+pub fn row_note_for(row: &Row, act: &Action) -> Option<String> {
+    row.note.clone().or_else(|| row.fix.clone().filter(|_| matches!(act, Action::None)))
 }
 
 /// The first letter of a name, for an app with no icon.
@@ -535,60 +747,14 @@ pub fn error_title(msg: &str) -> String {
     }
 }
 
-/// How a row's versions read: a pill for an update, plain text otherwise.
-#[derive(Clone, PartialEq, Debug)]
-pub enum Versions {
-    /// "installed → latest", both shortened to fit.
-    Pair(String, String),
-    /// One version, with an optional muted word in front ("New", "Latest").
-    Single { label: Option<&'static str>, text: String, accent: bool, pill: bool },
-    None,
-}
-
-/// What the version column shows for a row, and the full text for its tooltip.
-/// `max` is how many characters one version may take; `done` means its update just ran.
-/// In a `narrow` window a long pair becomes "New <latest>", so the name keeps its room.
-pub fn versions(row: &Row, max: usize, done: bool, narrow: bool) -> (Versions, String) {
-    let installed = row.installed.as_deref().unwrap_or("");
-    let latest = row.latest.as_deref().unwrap_or("");
-    let count = is_count(row);
-    match row.status {
-        // A count ("3 updates") once updated: the action column already says "Updated".
-        Status::Update if done && count => (Versions::None, String::new()),
-        // Just updated or installed: the new version, plain, until the re-check confirms it.
-        Status::Update | Status::NotInstalled if done => {
-            let what = if row.status == Status::NotInstalled { "Installed" } else { "Updated to" };
-            (Versions::Single { label: None, text: elide(latest, max), accent: false, pill: false }, format!("{what} {latest}"))
-        }
-        // A count ("3 updates") is not a version: no "New", nothing to compare.
-        Status::Update if count => (Versions::Single { label: None, text: elide(latest, max), accent: true, pill: true }, latest.to_string()),
-        Status::Update => {
-            let full = format!("Installed: {}\nLatest: {}", or_unknown(installed), or_unknown(latest));
-            if installed.is_empty() {
-                return (Versions::Single { label: Some("New"), text: elide(latest, max), accent: true, pill: true }, full);
-            }
-            if narrow && installed.chars().count() + latest.chars().count() > 16 {
-                // Without the start both share, cut at the end so what changed stays visible.
-                // "New" only when the whole version still fits beside it.
-                let (_, b) = strip_common(installed, latest);
-                let label = (b.chars().count() <= max).then_some("New");
-                return (Versions::Single { label, text: elide(&b, max), accent: true, pill: true }, full);
-            }
-            let (a, b) = short_pair(installed, latest, max);
-            (Versions::Pair(a, b), full)
-        }
-        Status::NotInstalled | Status::Unknown if !latest.is_empty() => {
-            (Versions::Single { label: Some("Latest"), text: elide(latest, max), accent: false, pill: false }, format!("Latest: {latest}"))
-        }
-        Status::UpToDate | Status::NoSource if !installed.is_empty() => {
-            (Versions::Single { label: None, text: elide(installed, max), accent: false, pill: false }, format!("Installed: {installed}"))
-        }
-        _ => (Versions::None, String::new()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn keeps_the_last_frame_of_animated_output() {
+        let raw = "From 1 → 2\n\x1b[?25l│\n◒  Upgrading\x1b[999D\x1b[J◐  Upgrading.\x1b[999D\x1b[J◇  Upgrade complete\n\x1b[31mred\x1b[0m\n";
+        assert_eq!(super::clean_output(raw), "From 1 → 2\n│\n◇  Upgrade complete\nred");
+    }
+
     #[test]
     fn names_download_check_failures() {
         let r = super::failure_reason;
@@ -646,21 +812,101 @@ mod tests {
     }
 
     #[test]
-    fn counts_never_say_new() {
+    fn small_text_helpers() {
         use crate::model::Row;
-        let mut r = Row::new("Runtimes", "flatpak");
-        r.latest = Some("3 updates".into());
-        r.status = crate::model::Status::Update;
-        let (v, _) = super::versions(&r, 18, false, false);
-        assert_eq!(v, super::Versions::Single { label: None, text: "3 updates".into(), accent: true, pill: true });
-        let r = Row::new("x", "y").versions("1.0", "1.1", false);
-        assert_eq!(super::versions(&r, 18, false, false).0, super::Versions::Pair("1.0".into(), "1.1".into()));
-        let long = Row::new("x", "y").versions("2026.12.07.1821-8ccc24e8", "2026.12.08.1245-89e405e2b", true);
-        assert!(matches!(super::versions(&long, 12, false, true).0, super::Versions::Single { label: None, .. }));
-        assert!(matches!(super::versions(&r, 12, false, true).0, super::Versions::Pair(..)));
         assert_eq!(super::letter("  7zip"), "7");
         assert_eq!(super::error_title("sources.toml line 12: expected"), "Your tracked apps file has a mistake on line 12");
         let fix = Row::new("System", "system").fix("Restart the computer to finish installing 45.1.");
-        assert_eq!(super::row_note(&fix).as_deref(), Some("Restart the computer to finish installing 45.1."));
+        assert_eq!(super::row_note_for(&fix, &fix.action()).as_deref(), Some("Restart the computer to finish installing 45.1."));
+        let r = Row::new("DemoGame", "app").note("Look for news at https://example.com/.");
+        assert_eq!(super::link_in(&r).as_deref(), Some("https://example.com/"));
+        assert_eq!(super::link_in(&Row::new("x", "app").note("nothing here")), None);
+        assert_eq!((super::source_label("flatpak user"), super::source_label("appimage, may self-update"), super::source_label("app")), ("Flatpak", "AppImage", "Direct download"));
+    }
+
+    #[test]
+    fn versions_always_show_what_changed() {
+        let v = |a: &str, b: &str, m: usize| super::version_parts(a, b, m);
+        let s = |x: &str, y: &str, z: &str| (x.to_string(), y.to_string(), z.to_string());
+        assert_eq!(v("19.39161.7", "19.56994.1", 18), s("19.39161.7", "19.", "56994.1"));
+        assert_eq!(v("20160809", "20260707", 18), s("20160809", "", "20260707"), "no separator: the whole version");
+        assert_eq!(v("0.2026.12.02.08.21.stable_02-1", "0.2026.12.16.08.18.stable_00-1", 18), s("0.2026.12.02.08.2…", "0.2026.12.", "16.08.1…"));
+        // Only the very end differs: the shared start goes, not the change.
+        assert_eq!(v("2026.12.21.2130-8e0c24c29", "2026.12.21.2130-8e0c24d00", 18), s("…8e0c24c29", "…", "8e0c24d00"));
+        assert_eq!(v("1.0", "1.0", 18), s("1.0", "1.", "0"));
+    }
+
+    #[test]
+    fn stages_follow_status_job_and_choices() {
+        use super::{Filter, Job, Stage, stage_of};
+        use crate::model::Row;
+        let at = |r: &Row, job: Option<&Job>, skip: Option<&str>, done: bool| stage_of(r, &r.action(), job, skip, done);
+        let up = Row::new("a", "app").versions("1", "2", false).fix("upcheck get a");
+        assert_eq!(at(&up, None, None, false), Stage::Ready);
+        assert_eq!(at(&up, None, Some("2"), false), Stage::Skipped);
+        assert_eq!(at(&up, None, Some("1.5"), false), Stage::Ready, "a newer version than the skipped one shows again");
+        assert_eq!(at(&up, Some(&Job::Queued), Some("2"), false), Stage::Running);
+        assert_eq!(at(&up, Some(&Job::Failed { reason: "x", log_at: 0 }), None, false), Stage::Ready);
+        assert_eq!(at(&up, Some(&Job::Done), None, true), Stage::Done);
+        // An update that ran today but still needs a restart isn't done.
+        let re = Row::new("os", "system").versions("1", "2", false).fix("Restart the computer to finish installing 2.");
+        assert_eq!(at(&re, None, None, true), Stage::Restart);
+        let dbx = Row::new("UEFI dbx", "firmware").versions("1", "2", false).fix("When you are sure, run `fwupdmgr update` in a terminal.");
+        assert_eq!(at(&dbx, None, None, false), Stage::Choice);
+        let wait = Row::new("Discord", "app").versions("1", "2", false).note("Not approved yet.");
+        assert_eq!(at(&wait, None, None, false), Stage::Waiting);
+        let ok = Row::new("b", "app").versions("2", "2", false);
+        assert_eq!((at(&ok, None, None, false), at(&ok, None, None, true)), (Stage::UpToDate, Stage::Done));
+        let mut partial = ok.clone();
+        partial.partial = true;
+        assert_eq!(at(&partial, None, None, false), Stage::Broken, "never call a half-checked app up to date");
+        assert!(Filter::You.fits(Stage::Choice) && !Filter::You.fits(Stage::Waiting) && Filter::Updates.fits(Stage::Waiting));
+    }
+
+    #[test]
+    fn saved_choices_survive_missing_fields() {
+        let s: super::Saved = serde_json::from_str(r#"{"skipped":{"Warp":"2"}}"#).unwrap();
+        assert_eq!((s.skipped["Warp"].as_str(), s.categories.len(), s.done.len()), ("2", 0, 0));
+    }
+
+    #[test]
+    fn now_is_hours_and_minutes() {
+        let t = super::now();
+        let b = t.as_bytes();
+        assert_eq!(b.len(), 5, "{t:?}");
+        assert_eq!(b[2], b':');
+        assert!([0, 1, 3, 4].iter().all(|&i| b[i].is_ascii_digit()), "{t:?}");
+    }
+
+    #[test]
+    fn job_lanes() {
+        use super::job_domain;
+        assert_eq!(job_domain("flatpak update --user -y org.mozilla.firefox"), "flatpak-user");
+        assert_eq!(job_domain("flatpak update --system -y com.valvesoftware.Steam"), "flatpak-system");
+        assert_eq!(job_domain("flatpak install -y foo"), "flatpak");
+        assert_eq!(job_domain("rpm-ostree upgrade"), "rpm-ostree");
+        assert_eq!(job_domain("brew upgrade btop"), "brew");
+        assert_eq!(job_domain("distrobox upgrade --all"), "distrobox");
+        assert_eq!(job_domain("ujust update"), "other:ujust update");
+        // Each download is its own lane, before upcheck's path is put in and after.
+        let (a, b) = (job_domain("upcheck get demomusic"), job_domain("upcheck get demochat"));
+        assert!(a.starts_with("get:") && a != b);
+        assert!(job_domain("'/opt/flatpak-tools/upcheck' get demomusic").starts_with("get:"));
+        assert!(job_domain("'/usr/bin/upcheck' get demomusic").starts_with("get:"));
+    }
+
+    #[test]
+    fn gui_cache_round_trips() {
+        use crate::model::Row;
+        let c = super::GuiCache {
+            rows: vec![Row::new("A", "appimage").versions("1", "2", false)],
+            ignore: vec!["B".into()],
+            tracked: vec![super::Tracked { name: "A".into(), kind: "appimage".into(), flatpak: None, icon: None }],
+            ignored_icons: vec![("b".into(), "/x.png".into())],
+            checked_at: Some("07:42".into()),
+        };
+        let back: super::GuiCache = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
+        assert_eq!((back.rows.len(), back.rows[0].status, back.checked_at.as_deref()), (1, crate::model::Status::Update, Some("07:42")));
+        assert_eq!((back.ignore, back.tracked[0].name.as_str(), back.ignored_icons.len()), (vec!["B".to_string()], "A", 1));
     }
 }

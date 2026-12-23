@@ -1,9 +1,9 @@
 //! One result line per app.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
-#[derive(Serialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     Update,
@@ -14,7 +14,7 @@ pub enum Status {
     UpToDate,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Row {
     pub name: String,
     /// Where the app came from: flatpak, appimage, brew, rpm, system...
@@ -27,11 +27,14 @@ pub struct Row {
     pub note: Option<String>,
     /// The check ran but couldn't confirm everything (e.g. a container's package lists were stale):
     /// its updates are real, but more may be waiting. Counts as a failed check in the summary.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub partial: bool,
     /// The app's icon file (PNG or SVG), for the window.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<std::path::PathBuf>,
+    /// The window's sidebar category; filled in by the window (see `category.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
 }
 
 impl Row {
@@ -46,6 +49,7 @@ impl Row {
             note: None,
             partial: false,
             icon: None,
+            category: None,
         }
     }
 
@@ -65,9 +69,9 @@ impl Row {
 
     /// Like `versions`, with the order worked out by the caller (e.g. RPM's rules).
     pub fn versions_by(mut self, installed: &str, latest: &str, exact: bool, order: Option<Ordering>) -> Row {
-        use crate::util::{clean, has_number, strip_v};
-        // Build IDs are shown as they are; other versions without a name prefix.
-        let show = |v: &str| if exact { strip_v(v) } else { clean(v) };
+        use crate::util::{has_number, shown, strip_v};
+        // Build IDs are shown as they are; other versions without a name prefix or build metadata.
+        let show = |v: &str| shown(v, exact);
         self.installed = Some(show(installed));
         self.latest = Some(show(latest));
         self.status = if exact {
@@ -103,6 +107,11 @@ impl Row {
         self
     }
 
+    /// The update is already downloaded and only needs a restart (see `system::restart_text`).
+    pub fn needs_restart(&self) -> bool {
+        self.status == Status::Update && self.fix.as_deref().is_some_and(|f| f.starts_with("Restart the computer"))
+    }
+
     /// What a button for this row should do, worked out from its fix text.
     pub fn action(&self) -> Action {
         let Some(fix) = self.fix.as_deref().map(str::trim).filter(|f| !f.is_empty()) else { return Action::None };
@@ -111,8 +120,8 @@ impl Row {
         if fix.starts_with("https://") || prose {
             return url.map(|u| Action::Open(u.to_string())).unwrap_or(Action::None);
         }
-        // ujust recipes can ask questions, so they get a terminal.
-        if fix.starts_with("ujust") {
+        // ujust recipes and firmware updates can ask questions, so they get a terminal.
+        if fix.starts_with("ujust") || fix.starts_with("fwupdmgr") {
             return Action::Terminal(fix.to_string());
         }
         // rpm-ostree asks polkit itself (on Bazzite the desktop user needs no password),
@@ -152,6 +161,8 @@ mod tests {
     #[test]
     fn picks_actions() {
         assert_eq!(with_fix("upcheck get demomusic"), Action::Run("upcheck get demomusic".into()));
+        let file = "upcheck get '/home/me/My Apps/App.AppImage'";
+        assert_eq!(with_fix(file), Action::Run(file.into()));
         assert_eq!(with_fix("flatpak update --user -y a.b"), Action::Run("flatpak update --user -y a.b".into()));
         assert_eq!(with_fix("ujust update"), Action::Terminal("ujust update".into()));
         assert_eq!(with_fix("sudo rpm-ostree update --install x"), Action::Run("rpm-ostree update --install x".into()));

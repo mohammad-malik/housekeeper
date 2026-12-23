@@ -1,9 +1,20 @@
 //! Small helpers: running programs, downloading, paths and version comparison.
 
+use futures_util::StreamExt;
+use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
-use std::io::Write;
+use std::collections::HashMap;
+use std::io::{BufReader, BufWriter, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::{OnceLock, RwLock};
+use std::time::Duration;
+use wait_timeout::ChildExt;
+
+/// A stable 64-bit FNV-1a hash, so cache names stay the same between runs and Rust versions.
+pub fn fnv1a(data: &[u8]) -> u64 {
+    data.iter().fold(0xcbf29ce484222325, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3))
+}
 
 pub fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()))
@@ -18,6 +29,15 @@ pub fn expand(p: &str) -> PathBuf {
     }
 }
 
+/// One shell word for `s`, keeping its case (for file paths): bare when safe, else single-quoted.
+pub fn shell_quote(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./~+".contains(c)) && !s.starts_with('~') {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+}
+
 /// An XDG base folder such as `XDG_STATE_HOME`, ignoring empty or relative values as the spec says.
 pub fn xdg_dir(var: &str, fallback: &str) -> PathBuf {
     std::env::var_os(var)
@@ -26,19 +46,28 @@ pub fn xdg_dir(var: &str, fallback: &str) -> PathBuf {
         .unwrap_or_else(|| expand(fallback))
 }
 
-/// Is a program available on PATH?
+/// Is a program available on PATH? Cached for the lifetime of the process.
 pub fn have(prog: &str) -> bool {
-    std::env::var_os("PATH")
+    static CACHE: OnceLock<RwLock<HashMap<String, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Ok(map) = cache.read() {
+        if let Some(&hit) = map.get(prog) {
+            return hit;
+        }
+    }
+    let found = std::env::var_os("PATH")
         .map(|paths| std::env::split_paths(&paths).any(|d| d.join(prog).is_file()))
-        .unwrap_or(false)
+        .unwrap_or(false);
+    if let Ok(mut map) = cache.write() {
+        map.insert(prog.to_string(), found);
+    }
+    found
 }
 
-/// A command under `timeout`, with untranslated output so it can be parsed.
-/// `-k 5` kills it outright if it ignores the first signal.
-fn timed(secs: u32, prog: &str, args: &[&str]) -> Command {
-    let mut cmd = Command::new("timeout");
-    cmd.args(["-k", "5", &secs.to_string(), prog])
-        .args(args)
+/// A command with untranslated output so it can be parsed.
+fn command(prog: &str, args: &[&str]) -> Command {
+    let mut cmd = Command::new(prog);
+    cmd.args(args)
         .env("LC_ALL", "C.UTF-8")
         .env_remove("LANGUAGE")
         // `brew outdated` would otherwise run `brew update` first, changing Homebrew itself.
@@ -46,25 +75,56 @@ fn timed(secs: u32, prog: &str, args: &[&str]) -> Command {
     cmd
 }
 
-fn timed_out(prog: &str, secs: u32, out: &Output) -> Option<String> {
-    // 124: timed out; 137: killed after ignoring the first signal.
-    matches!(out.status.code(), Some(124 | 137)).then(|| format!("{prog} took longer than {secs}s"))
+fn wait_with_timeout(
+    mut child: std::process::Child,
+    prog: &str,
+    secs: u32,
+) -> Result<Output, String> {
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let mut stderr = child.stderr.take().expect("stderr is piped");
+    let t_out = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let t_err = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        buf
+    });
+    let status = match child.wait_timeout(Duration::from_secs(secs as u64)) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = t_out.join();
+            let _ = t_err.join();
+            return Err(format!("{prog} took longer than {secs}s"));
+        }
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = t_out.join();
+            let _ = t_err.join();
+            return Err(format!("could not wait for {prog}: {e}"));
+        }
+    };
+    Ok(Output {
+        status,
+        stdout: t_out.join().unwrap_or_default(),
+        stderr: t_err.join().unwrap_or_default(),
+    })
 }
 
-/// Run a program under `timeout`, returning its raw output whatever the exit code.
+/// Run a program with a timeout, returning its raw output whatever the exit code.
 pub fn run_raw(secs: u32, prog: &str, args: &[&str]) -> Result<Output, String> {
-    let out = timed(secs, prog, args)
+    let child = command(prog, args)
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("could not start {prog}: {e}"))?;
-    match timed_out(prog, secs, &out) {
-        Some(e) => Err(e),
-        // `timeout` exits 126 or 127 when it can't run the program at all.
-        None if matches!(out.status.code(), Some(126 | 127)) && out.stdout.is_empty() => {
-            Err(format!("could not start {prog}: {}", String::from_utf8_lossy(&out.stderr).trim()))
-        }
-        None => Ok(out),
-    }
+    wait_with_timeout(child, prog, secs)
 }
 
 fn failure(prog: &str, out: &Output) -> String {
@@ -92,21 +152,21 @@ pub fn run(secs: u32, prog: &str, args: &[&str]) -> Result<String, String> {
     run_bytes(secs, prog, args).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
-/// Feed `input` to a program's stdin under `timeout` and return its stdout.
+/// Feed `input` to a program's stdin with a timeout and return its stdout.
 pub fn run_input(secs: u32, prog: &str, args: &[&str], input: Vec<u8>) -> Result<Vec<u8>, String> {
-    let mut child = timed(secs, prog, args)
+    let mut child = command(prog, args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("could not start {prog}: {e}"))?;
     let mut stdin = child.stdin.take().expect("stdin is piped");
-    let writer = std::thread::spawn(move || stdin.write_all(&input));
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+    });
+    let out = wait_with_timeout(child, prog, secs);
     let _ = writer.join();
-    if let Some(e) = timed_out(prog, secs, &out) {
-        return Err(e);
-    }
+    let out = out?;
     if out.status.success() {
         Ok(out.stdout)
     } else {
@@ -114,70 +174,342 @@ pub fn run_input(secs: u32, prog: &str, args: &[&str], input: Vec<u8>) -> Result
     }
 }
 
-/// Decompress with gzip / zstd / xz / bzip2 (`-dc`).
+/// Decompress with gzip (in-process) or zstd / xz / bzip2 (`-dc`).
 pub fn pipe(prog: &str, input: Vec<u8>) -> Result<Vec<u8>, String> {
+    if prog == "gzip" {
+        let mut decoder = flate2::read::GzDecoder::new(&input[..]);
+        let mut out = Vec::with_capacity(input.len().saturating_mul(4));
+        decoder.read_to_end(&mut out).map_err(|e| format!("gzip: {e}"))?;
+        return Ok(out);
+    }
     run_input(60, prog, &["-dc"], input)
 }
 
-const UA: &str = "upcheck/0.1 (update checker)";
+pub const UA: &str = "upcheck/0.1 (update checker)";
 
-/// curl config read from stdin, so a GitHub token never shows up in the process list.
-fn curl_config(url: &str) -> Vec<u8> {
-    match std::env::var("GITHUB_TOKEN") {
-        Ok(token) if url.starts_with("https://api.github.com/") && !token.trim().is_empty() => {
-            format!("header = \"Authorization: Bearer {}\"\n", token.trim()).into_bytes()
-        }
-        _ => vec![],
-    }
+/// Shared async runtime for the pooled HTTP/2 client.
+pub fn http_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("failed to build tokio runtime")
+    })
 }
 
-/// Download a URL into memory with curl.
-pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
-    let args = [
-        "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "15", "--max-time", "45", "-A", UA,
-        "-K", "-", url,
-    ];
-    run_input(50, "curl", &args, curl_config(url)).map_err(|e| {
-        if url.starts_with("https://api.github.com/") && (e.contains("403") || e.contains("429")) {
-            "GitHub's API hourly limit was hit. Wait an hour, or set GITHUB_TOKEN.".to_string()
-        } else if url.starts_with("https://api.github.com/") && e.contains("401") {
-            "GitHub's API refused GITHUB_TOKEN (expired or wrong?).".to_string()
+fn https_redirect_policy(max: usize) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= max {
+            attempt.error("too many redirects")
+        } else if attempt.url().scheme() != "https" {
+            attempt.error("refused redirect to non-https URL")
         } else {
-            format!("download failed: {url} ({e})")
+            attempt.follow()
         }
     })
 }
 
+/// Shared pooled HTTP/2 client (HTTPS-only, follows up to 10 HTTPS redirects).
+pub fn http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(UA)
+            .https_only(true)
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(45))
+            .pool_max_idle_per_host(16)
+            .tcp_nodelay(true)
+            .redirect(https_redirect_policy(10))
+            .build()
+            .expect("failed to build HTTP client")
+    })
+}
+
+/// Shared pooled HTTP/2 client that never follows redirects (for 1-RTT redirect checks and OCI HEAD).
+pub fn http_client_no_redirect() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(UA)
+            .https_only(true)
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(20))
+            .pool_max_idle_per_host(16)
+            .tcp_nodelay(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("failed to build no-redirect HTTP client")
+    })
+}
+
+/// Shared pooled client for large streaming downloads (no total timeout; stalls checked per chunk).
+fn http_download_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(UA)
+            .https_only(true)
+            .connect_timeout(Duration::from_secs(20))
+            .pool_max_idle_per_host(8)
+            .tcp_nodelay(true)
+            .redirect(https_redirect_policy(10))
+            .build()
+            .expect("failed to build download HTTP client")
+    })
+}
+
+fn github_token(url: &str) -> Option<String> {
+    if !url.starts_with("https://api.github.com/") {
+        return None;
+    }
+    std::env::var("GITHUB_TOKEN").ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+fn format_reqwest_error(url: &str, e: &reqwest::Error) -> String {
+    if e.is_timeout() {
+        return format!("download failed: {url} (request timed out)");
+    }
+    let msg = e.to_string();
+    if e.is_connect() && (msg.contains("dns") || msg.contains("lookup") || msg.contains("resolve")) {
+        return format!("download failed: {url} (could not resolve host: {msg})");
+    }
+    format!("download failed: {url} ({msg})")
+}
+
+fn format_http_status(url: &str, status: reqwest::StatusCode) -> String {
+    let code = status.as_u16();
+    if url.starts_with("https://api.github.com/") && (code == 403 || code == 429) {
+        return "GitHub's API hourly limit was hit. Wait an hour, or set GITHUB_TOKEN.".to_string();
+    }
+    if url.starts_with("https://api.github.com/") && code == 401 {
+        return "GitHub's API refused GITHUB_TOKEN (expired or wrong?).".to_string();
+    }
+    let reason = status.canonical_reason().unwrap_or("");
+    if reason.is_empty() {
+        format!("download failed: {url} (error: {code})")
+    } else {
+        format!("download failed: {url} (error: {code} {reason})")
+    }
+}
+
+/// Download a URL into memory using the shared HTTP/2 connection pool.
+pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
+    if !url.starts_with("https://") {
+        return Err(format!("download failed: {url} (only https:// is allowed)"));
+    }
+    let url_s = url.to_string();
+    http_runtime().block_on(async move {
+        let mut req = http_client().get(&url_s);
+        if let Some(tok) = github_token(&url_s) {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await.map_err(|e| format_reqwest_error(&url_s, &e))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format_http_status(&url_s, status));
+        }
+        resp.bytes().await.map(|b| b.to_vec()).map_err(|e| format_reqwest_error(&url_s, &e))
+    })
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct HttpCacheEntry {
+    etag: Option<String>,
+    last_modified: Option<String>,
+    body: String,
+}
+
+fn http_cache_path(url: &str) -> PathBuf {
+    crate::config::cache_dir().join("http").join(format!("{:016x}.json", fnv1a(url.as_bytes())))
+}
+
+/// Conditional HTTP GET backed by ETag / Last-Modified on disk.
+/// Ideal for JSON version manifests and repomd.xml where 304 Not Modified avoids body transfer.
+pub fn fetch_cached(url: &str) -> Result<Vec<u8>, String> {
+    if !url.starts_with("https://") {
+        return Err(format!("download failed: {url} (only https:// is allowed)"));
+    }
+    let cache_path = http_cache_path(url);
+    let cached: Option<HttpCacheEntry> = std::fs::read(&cache_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+
+    let url_s = url.to_string();
+    let etag = cached.as_ref().and_then(|c| c.etag.clone());
+    let last_mod = cached.as_ref().and_then(|c| c.last_modified.clone());
+
+    let fetched = http_runtime().block_on(async move {
+        let mut req = http_client().get(&url_s);
+        if let Some(tok) = github_token(&url_s) {
+            req = req.bearer_auth(tok);
+        }
+        if let Some(ref e) = etag {
+            req = req.header(reqwest::header::IF_NONE_MATCH, e);
+        }
+        if let Some(ref lm) = last_mod {
+            req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm);
+        }
+        let resp = req.send().await.map_err(|e| format_reqwest_error(&url_s, &e))?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(format_http_status(&url_s, status));
+        }
+        let new_etag = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let new_lm = resp.headers().get(reqwest::header::LAST_MODIFIED).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let bytes = resp.bytes().await.map(|b| b.to_vec()).map_err(|e| format_reqwest_error(&url_s, &e))?;
+        Ok(Some((bytes, new_etag, new_lm)))
+    })?;
+
+    match fetched {
+        None => {
+            if let Some(c) = cached {
+                Ok(c.body.into_bytes())
+            } else {
+                fetch(url)
+            }
+        }
+        Some((bytes, new_etag, new_lm)) => {
+            if (new_etag.is_some() || new_lm.is_some()) && bytes.len() <= 2 * 1024 * 1024 {
+                if let Ok(body) = std::str::from_utf8(&bytes) {
+                    let entry = HttpCacheEntry { etag: new_etag, last_modified: new_lm, body: body.to_string() };
+                    if let Ok(json) = serde_json::to_vec(&entry) {
+                        let _ = write_cache_atomic(&cache_path, &json);
+                    }
+                }
+            }
+            Ok(bytes)
+        }
+    }
+}
+
+/// Atomically write a cache file (best-effort; ignores errors if cache dir isn't writable).
+pub fn write_cache_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tid = fnv1a(format!("{:?}", std::thread::current().id()).as_bytes());
+    let tmp = path.with_file_name(format!(".{name}.{}.{:x}.tmp", std::process::id(), tid));
+    if let Err(e) = std::fs::write(&tmp, data) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 pub fn fetch_json(url: &str) -> Result<serde_json::Value, String> {
-    let body = fetch(url)?;
+    let body = fetch_cached(url)?;
     serde_json::from_slice(&body).map_err(|e| format!("bad JSON from {url}: {e}"))
 }
 
-/// The URL a page ends up at after following its redirects (HEAD requests only).
-pub fn final_url(url: &str) -> Result<String, String> {
-    let args = [
-        "-fsSIL", "--max-redirs", "5", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "15",
-        "--max-time", "20", "-A", UA, "-o", "/dev/null", "-w", "%{url_effective}", url,
-    ];
-    run(25, "curl", &args).map(|s| s.trim().to_string()).map_err(|e| format!("{url}: {e}"))
+/// Resolve a redirect `Location` header against `base`, enforcing HTTPS.
+fn resolve_https_redirect(base: &str, location: &str) -> Result<String, String> {
+    let base_url = reqwest::Url::parse(base).map_err(|e| format!("{base}: {e}"))?;
+    let next = base_url.join(location).map_err(|e| format!("{base}: bad redirect ({e})"))?;
+    if next.scheme() != "https" {
+        return Err(format!("{base}: refused redirect to non-https URL"));
+    }
+    Ok(next.into())
 }
 
-/// Download a URL to a file, showing curl's progress bar. Gives up if the transfer
-/// stalls (under 1 KB/s for a minute) instead of hanging.
-pub fn download_to(url: &str, dest: &Path) -> Result<(), String> {
-    let status = Command::new("curl")
-        .args(["-fL", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "20"])
-        .args(["--speed-limit", "1024", "--speed-time", "60", "-#", "-A", UA, "-o"])
-        .arg(dest)
-        .arg(url)
-        .stdin(Stdio::null())
-        .status()
-        .map_err(|e| format!("could not start curl: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("download failed: {url}"))
+/// The URL a page ends up at after following redirects (HEAD requests only).
+/// Stops early as soon as `stop(&url)` returns true, saving a full round-trip on GitHub tags!
+pub fn final_url_until(url: &str, stop: impl Fn(&str) -> bool) -> Result<String, String> {
+    if !url.starts_with("https://") {
+        return Err(format!("{url}: only https:// is allowed"));
     }
+    let start = url.to_string();
+    http_runtime().block_on(async move {
+        let client = http_client_no_redirect();
+        let mut cur = start;
+        for _ in 0..=5 {
+            let resp = client.head(&cur).send().await.map_err(|e| format!("{cur}: {e}"))?;
+            let status = resp.status();
+            if status.is_redirection() {
+                let Some(loc) = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) else {
+                    return Ok(cur);
+                };
+                let next = resolve_https_redirect(&cur, loc)?;
+                if stop(&next) {
+                    return Ok(next);
+                }
+                cur = next;
+                continue;
+            }
+            if status.is_success() {
+                return Ok(cur);
+            }
+            let reason = status.canonical_reason().unwrap_or("");
+            return Err(format!("{cur}: error: {} {reason}", status.as_u16()));
+        }
+        Err(format!("{cur}: too many redirects"))
+    })
+}
+
+/// Download a URL to a file, hashing its SHA-256 on the fly in a single streaming pass.
+/// Gives up if the transfer stalls (no bytes for 60s) instead of hanging.
+pub fn download_to_with_sha256(url: &str, dest: &Path) -> Result<String, String> {
+    if !url.starts_with("https://") {
+        return Err(format!("download failed: {url} (only https:// is allowed)"));
+    }
+    let url_s = url.to_string();
+    let dest = dest.to_path_buf();
+    let tty = std::io::stderr().is_terminal();
+
+    http_runtime().block_on(async move {
+        let resp = http_download_client()
+            .get(&url_s)
+            .send()
+            .await
+            .map_err(|e| format_reqwest_error(&url_s, &e))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format_http_status(&url_s, status));
+        }
+        let total = resp.content_length();
+        let file = std::fs::File::create(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        let mut hasher = Sha256::new();
+        let mut stream = resp.bytes_stream();
+        let mut downloaded: u64 = 0;
+        let mut last_pct: u64 = 101;
+
+        while let Some(item) = tokio::time::timeout(Duration::from_secs(60), stream.next())
+            .await
+            .map_err(|_| format!("download failed: {url_s} (timed out)"))?
+        {
+            let chunk = item.map_err(|e| format_reqwest_error(&url_s, &e))?;
+            writer.write_all(&chunk).map_err(|e| format!("{}: {e}", dest.display()))?;
+            hasher.update(&chunk);
+            downloaded += chunk.len() as u64;
+            if tty {
+                if let Some(t) = total.filter(|&t| t > 0) {
+                    let pct = (downloaded.saturating_mul(100) / t).min(100);
+                    if pct != last_pct {
+                        last_pct = pct;
+                        let _ = write!(std::io::stderr(), "\r  {pct:3}% ({:.1} / {:.1} MB)", downloaded as f64 / 1e6, t as f64 / 1e6);
+                        let _ = std::io::stderr().flush();
+                    }
+                }
+            }
+        }
+        if tty && last_pct <= 100 {
+            let _ = writeln!(std::io::stderr());
+        }
+        writer.flush().map_err(|e| format!("{}: {e}", dest.display()))?;
+        let digest = hasher.finalize();
+        Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+    })
 }
 
 /// Can files be created in `dir`? Checked before a long download.
@@ -189,11 +521,21 @@ pub fn writable_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// SHA-256 of a file, as lowercase hex.
+/// SHA-256 of a file, as lowercase hex (pure Rust, buffered, no subprocess).
 pub fn sha256(path: &Path) -> Result<String, String> {
-    let p = path.to_str().ok_or("path is not valid UTF-8")?;
-    let out = run(120, "sha256sum", &["--", p])?;
-    out.split_whitespace().next().map(str::to_lowercase).ok_or_else(|| "sha256sum printed nothing".into())
+    let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut reader = BufReader::with_capacity(256 * 1024, f);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| format!("{}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Strip whitespace and a leading `v` ("v1.2" -> "1.2"); nothing else.
@@ -218,6 +560,19 @@ pub fn clean(v: &str) -> String {
             (v_next || plain).then(|| strip_v(rest))
         })
         .unwrap_or_else(|| v.to_string())
+}
+
+/// A version as shown: `clean`, without build metadata ("0.132.0+g6db2b82" -> "0.132.0"),
+/// which comparisons ignore anyway. Build IDs (`exact`) keep everything but a leading "v".
+pub fn shown(v: &str, exact: bool) -> String {
+    if exact {
+        return strip_v(v);
+    }
+    let v = clean(v);
+    match v.split_once('+') {
+        Some((base, _)) if base.ends_with(|c: char| c.is_ascii_digit()) => base.to_string(),
+        _ => v,
+    }
 }
 
 /// Does the version contain any number at all ("continuous", "latest" don't)?
@@ -293,9 +648,12 @@ pub fn rpmvercmp(a: &str, b: &str) -> Ordering {
         }
         let (sa, sb) = (&a[..na], &b[..nb]);
         let ord = if numeric {
-            let trim = |s: &[u8]| -> Vec<u8> { s.iter().copied().skip_while(|c| *c == b'0').collect() };
+            fn trim(s: &[u8]) -> &[u8] {
+                let first = s.iter().position(|&c| c != b'0').unwrap_or(s.len());
+                &s[first..]
+            }
             let (ta, tb) = (trim(sa), trim(sb));
-            ta.len().cmp(&tb.len()).then_with(|| ta.cmp(&tb))
+            ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb))
         } else {
             sa.cmp(sb)
         };
@@ -405,6 +763,13 @@ mod tests {
     use Ordering::*;
 
     #[test]
+    fn quotes_paths_keeping_case() {
+        assert_eq!(shell_quote("/home/Me/Apps/App.AppImage"), "/home/Me/Apps/App.AppImage");
+        assert_eq!(shell_quote("/home/me/My Apps/it's.AppImage"), r"'/home/me/My Apps/it'\''s.AppImage'");
+        assert_eq!(shell_quote("~/x"), "'~/x'");
+    }
+
+    #[test]
     fn compares_versions() {
         assert_eq!(compare("0.17.3", "v0.18.0"), Some(Less));
         assert_eq!(compare("v0.1.15", "0.1.15"), Some(Equal));
@@ -440,6 +805,14 @@ mod tests {
     }
 
     #[test]
+    fn shows_versions_without_build_metadata() {
+        assert_eq!(shown("0.132.0+g6db2b82", false), "0.132.0");
+        assert_eq!(shown("v1.2.3", false), "1.2.3");
+        assert_eq!(shown("0.132.0+g6db2b82", true), "0.132.0+g6db2b82");
+        assert_eq!(shown("c++", false), "c++");
+    }
+
+    #[test]
     fn cleans_versions() {
         assert_eq!(clean(" v1.2 "), "1.2");
         assert_eq!(clean("version"), "version");
@@ -469,5 +842,26 @@ mod tests {
         assert_eq!(rpm_compare("v0.2026.12.02.08.21.stable_02-1", "v0.2026.12.02.08.21.stable_02-1"), Equal);
         assert_eq!(rpm_compare("26.1201.41126-1", "26.1201.41126-2"), Less);
         assert_eq!(rpm_compare("010", "10"), Equal);
+    }
+
+    #[test]
+    fn in_process_gzip_and_sha256() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(b"hello lightning fast upcheck").unwrap();
+        let gz = enc.finish().unwrap();
+        assert_eq!(pipe("gzip", gz).unwrap(), b"hello lightning fast upcheck");
+
+        let p = std::env::temp_dir().join(format!("upcheck-sha-test-{}", std::process::id()));
+        std::fs::write(&p, b"abc").unwrap();
+        assert_eq!(sha256(&p).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        let _ = std::fs::remove_file(&p);
+
+        assert_eq!(
+            resolve_https_redirect("https://github.com/o/r/releases/latest", "/o/r/releases/tag/v1.0").unwrap(),
+            "https://github.com/o/r/releases/tag/v1.0"
+        );
+        assert!(resolve_https_redirect("https://github.com/o/r", "http://evil.example/x").is_err());
     }
 }

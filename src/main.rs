@@ -1,10 +1,12 @@
 //! upcheck: one command that checks every app on this machine for updates.
 
 mod appimage;
+mod category;
 mod config;
 mod gui;
 mod icons;
 mod model;
+mod scan;
 mod system;
 mod upstream;
 mod util;
@@ -23,9 +25,11 @@ USAGE
   upcheck                 Check everything; show what needs updating
   upcheck gui             Open the window version
   upcheck --all           Also list every up-to-date app with its version
-  upcheck --distrobox     Also check inside Distrobox containers (starts them)
+  upcheck --distrobox     Also check inside stopped Distrobox containers (starts them)
   upcheck --json          Print results as JSON
   upcheck get <name>      Download and install the latest release of a tracked app
+  upcheck get <file.AppImage>
+                          Replace an AppImage with its newest GitHub release
   upcheck mark <name> <version>
                           Record the installed version of an app upcheck can't read
   upcheck config          Show where the sources file is (created on first run)
@@ -55,7 +59,7 @@ fn main() {
             print!("{HELP}");
             Ok(0)
         }
-        Some("get") => arity(2, "upcheck get <name>").and_then(|_| config::load()).and_then(|c| get(&c, &args[1])).map(|_| 0),
+        Some("get") => arity(2, "upcheck get <name or AppImage file>").and_then(|_| config::load()).and_then(|c| get(&c, &args[1])).map(|_| 0),
         Some("mark") => arity(3, "upcheck mark <name> <version>")
             .and_then(|_| config::load())
             .and_then(|c| mark(&c, &args[1], &args[2]))
@@ -88,6 +92,104 @@ fn main() {
 
 /// Run every check in parallel and return rows sorted by status, then name.
 pub fn collect(cfg: &Config, distrobox: bool) -> Vec<Row> {
+    collect_streaming(cfg, distrobox, |_| {})
+}
+
+/// Lowercased names and Flatpak IDs to leave out.
+fn ignore_set(cfg: &Config) -> HashSet<String> {
+    cfg.ignore.iter().map(|s| s.trim().to_lowercase()).collect()
+}
+
+/// The tracked apps that aren't ignored by name or Flatpak ID.
+fn tracked<'a>(cfg: &'a Config, ignore: &'a HashSet<String>) -> impl Iterator<Item = &'a App> + 'a {
+    cfg.app.iter().filter(move |a| {
+        !ignore.contains(&a.name.to_lowercase())
+            && !a.installed_flatpak.as_ref().is_some_and(|id| ignore.contains(&id.to_lowercase()))
+    })
+}
+
+/// Check tracked apps in parallel, one thread each, handing each row to `on_row` as it is ready.
+/// Installed RPMs are read in one `rpm -q` for all of them, the first time an app needs it,
+/// while every app is already asking upstream for its latest version.
+fn check_apps(apps: &[&App], state: &config::State, on_row: impl Fn(&Row) + Sync) -> Vec<Row> {
+    let pkgs: Vec<&str> = {
+        let mut seen = HashSet::new();
+        apps.iter().filter_map(|a| a.installed_rpm.as_deref()).filter(|p| seen.insert(*p)).collect()
+    };
+    let rpm_env = std::sync::OnceLock::new();
+    let rpms = || {
+        rpm_env.get_or_init(|| {
+            let (rpms, rpms_loaded) = config::batch_rpm_versions(&pkgs);
+            config::LocalEnv { rpms, rpms_loaded, ..Default::default() }
+        })
+    };
+    let none = config::LocalEnv::default();
+    std::thread::scope(|s| {
+        let jobs: Vec<_> = apps
+            .iter()
+            .map(|app| {
+                let (rpms, none, on_row) = (&rpms, &none, &on_row);
+                let job = s.spawn(move || {
+                    let mut row = if app.installed_rpm.is_some() { app.check_lazy(state, rpms) } else { app.check_with_env(state, none) };
+                    row.icon = icons::for_app(app);
+                    on_row(&row);
+                    row
+                });
+                (app, job)
+            })
+            .collect();
+        jobs.into_iter()
+            .map(|(app, job)| {
+                job.join().unwrap_or_else(|_| {
+                    let row = Row::error(&app.name, "upcheck", "this check crashed");
+                    on_row(&row);
+                    row
+                })
+            })
+            .collect()
+    })
+}
+
+/// Layered RPMs installed into a deployment that's waiting for a restart don't show in `rpm -q` yet.
+/// If a package is already staged in the next deployment, turn its fix into a restart instruction
+/// (hiding the Update button, which would fail against the staged deployment); otherwise note that
+/// a restart is pending.
+fn note_restart(rows: &mut [Row], staged: &system::StagedState, apps: &[App]) {
+    for r in rows.iter_mut().filter(|r| r.kind == "rpm" && r.status == Status::Update) {
+        let Some(pkg) = apps.iter().find(|a| a.name.eq_ignore_ascii_case(&r.name)).and_then(|a| a.installed_rpm.as_deref()) else {
+            continue;
+        };
+        // Already layered from its repo: `rpm-ostree upgrade` updates it. A fix written for
+        // switching from a local RPM file (`--uninstall $(rpm -q ...)`) would now fail.
+        if staged.repo_rpms.contains(pkg) {
+            r.fix = Some("sudo rpm-ostree upgrade".into());
+        }
+        if !staged.pending {
+            continue;
+        }
+        // The row shows versions without a leading "v" (Warp's RPM has one), so compare without it.
+        // The version the next boot will have, when known exactly; else whether the package changed.
+        let ready = match (&staged.staged_versions, r.latest.as_deref()) {
+            (Some(versions), Some(latest)) => versions.get(pkg).is_some_and(|v| util::rpm_compare(&util::strip_v(v), &util::strip_v(latest)).is_ge()),
+            (Some(_), None) => false,
+            (None, _) => staged.staged_rpms.contains(pkg),
+        };
+        if ready {
+            r.fix = Some(match r.latest.as_deref() {
+                Some(v) => format!("Restart the computer to finish installing {v}. It is already staged for the next boot."),
+                None => "Restart the computer to finish installing the update. It is already staged for the next boot.".into(),
+            });
+        } else {
+            let n = "A system update is waiting for a restart. If you already ran the fix, restart first.";
+            r.note = Some(r.note.take().map_or(n.to_string(), |old| format!("{old} {n}")));
+        }
+    }
+}
+
+/// `collect`, also handing each group of rows to `on_batch` as soon as it is checked (icons set,
+/// ignored names left out), so a window can show them before the slowest check is done.
+/// The rows returned at the end are the finished report: notes added, names made unique, sorted.
+pub fn collect_streaming(cfg: &Config, distrobox: bool, on_batch: impl Fn(Vec<Row>) + Send + Sync) -> Vec<Row> {
     let claimed_flatpaks: HashSet<String> = cfg.app.iter().filter_map(|a| a.installed_flatpak.clone()).collect();
     let claimed_files: HashSet<PathBuf> = cfg
         .app
@@ -95,50 +197,60 @@ pub fn collect(cfg: &Config, distrobox: bool) -> Vec<Row> {
         .filter_map(|a| a.installed_appimage.as_deref())
         .map(|p| expand(p).canonicalize().unwrap_or_else(|_| expand(p)))
         .collect();
-    let ignore: HashSet<String> = cfg.ignore.iter().map(|s| s.trim().to_lowercase()).collect();
-    let dirs: Vec<PathBuf> = cfg.appimage_dirs.iter().map(|d| expand(d)).collect();
+    let ignore = ignore_set(cfg);
+    let dirs = scan::appimage_dirs(&cfg.appimage_dirs);
     let (state, state_error) = match config::load_state() {
         Ok(s) => (s, None),
         Err(e) => (config::State::new(), Some(Row::error("upcheck saved versions", "upcheck", e))),
     };
+    let apps: Vec<&App> = tracked(cfg, &ignore).collect();
+    let shown = |r: &Row| !ignore.contains(&r.name.to_lowercase());
+    let emit = |rows: Vec<Row>| -> Vec<Row> {
+        let batch: Vec<Row> = rows.iter().filter(|r| shown(r)).cloned().collect();
+        if !batch.is_empty() {
+            on_batch(batch);
+        }
+        rows
+    };
+    let staged_state = std::sync::Mutex::new(system::StagedState::default());
 
-    let (mut rows, restart_pending): (Vec<Row>, bool) = std::thread::scope(|s| {
-        let mut jobs = vec![
-            ("Flatpak", s.spawn(|| generic_icons(system::flatpak(&claimed_flatpaks, &ignore)))),
-            ("System image", s.spawn(|| generic_icons(system::rpm_ostree()))),
-            ("Homebrew", s.spawn(|| generic_icons(system::brew()))),
-            ("AppImages", s.spawn(|| system::appimages(&dirs, &claimed_files, &ignore))),
+    let mut rows: Vec<Row> = std::thread::scope(|s| {
+        let emit = &emit;
+        let staged_state = &staged_state;
+        let jobs = vec![
+            ("Flatpak", s.spawn(|| emit(generic_icons(system::flatpak_with_installed(&claimed_flatpaks, &ignore).0)))),
+            (
+                "System image",
+                s.spawn(|| {
+                    // One `rpm-ostree status` answers both questions.
+                    let (rows, staged) = system::rpm_ostree_with_pending();
+                    if let Ok(mut slot) = staged_state.lock() {
+                        *slot = staged;
+                    }
+                    emit(generic_icons(rows))
+                }),
+            ),
+            ("Homebrew", s.spawn(|| emit(generic_icons(system::brew())))),
+            ("AppImages", s.spawn(|| emit(system::appimages(&dirs, scan::launcher_appimages(), &claimed_files, &ignore)))),
+            ("Distrobox", s.spawn(|| emit(generic_icons(system::distrobox(distrobox))))),
+            ("Containers", s.spawn(|| emit(generic_icons(scan::containers())))),
+            ("Firmware", s.spawn(|| emit(generic_icons(scan::firmware())))),
+            ("Rust", s.spawn(|| emit(generic_icons(scan::rustup())))),
+            ("npm", s.spawn(|| emit(generic_icons(scan::npm())))),
+            ("Proton", s.spawn(|| emit(generic_icons(scan::proton())))),
+            ("Other programs", s.spawn(|| emit(generic_icons(scan::unknown_programs(&cfg.app))))),
         ];
-        if distrobox {
-            jobs.push(("Distrobox", s.spawn(|| generic_icons(system::distrobox()))));
-        }
-        let pending = s.spawn(system::restart_pending);
-        let ignored = |a: &&App| {
-            ignore.contains(&a.name.to_lowercase())
-                || a.installed_flatpak.as_ref().is_some_and(|id| ignore.contains(&id.to_lowercase()))
-        };
-        for app in cfg.app.iter().filter(|a| !ignored(a)) {
-            let state = &state;
-            jobs.push((app.name.as_str(), s.spawn(move || {
-                let mut row = app.check(state);
-                row.icon = icons::for_app(app);
-                vec![row]
-            })));
-        }
+        let tracked = s.spawn(|| check_apps(&apps, &state, |r| drop(emit(vec![r.clone()]))));
         // A crashed check shows up as an error instead of silently vanishing.
-        let rows = jobs
+        let mut rows: Vec<Row> = jobs
             .into_iter()
-            .flat_map(|(name, j)| j.join().unwrap_or_else(|_| vec![Row::error(name, "upcheck", "this check crashed")]))
+            .flat_map(|(name, j)| j.join().unwrap_or_else(|_| emit(vec![Row::error(name, "upcheck", "this check crashed")])))
             .collect();
-        (rows, pending.join().unwrap_or(false))
+        rows.extend(tracked.join().unwrap_or_else(|_| emit(vec![Row::error("Tracked apps", "upcheck", "this check crashed")])));
+        rows
     });
-    // Layered RPMs installed into a deployment that's waiting for a restart don't show in `rpm -q` yet.
-    if restart_pending {
-        for r in rows.iter_mut().filter(|r| r.kind == "rpm" && r.status == Status::Update) {
-            let n = "A system update is waiting for a restart. If you already ran the fix, restart first.";
-            r.note = Some(r.note.take().map_or(n.to_string(), |old| format!("{old} {n}")));
-        }
-    }
+    let staged = staged_state.into_inner().unwrap_or_default();
+    note_restart(&mut rows, &staged, &cfg.app);
     if state_error.is_some() {
         // `mark` can't help until the saved-versions file is fixed.
         for r in rows.iter_mut().filter(|r| r.status == Status::Unknown) {
@@ -156,6 +268,24 @@ pub fn collect(cfg: &Config, distrobox: bool) -> Vec<Row> {
     // Names made unique ("Firefox (user)") can be ignored too, as the window shows them.
     rows.retain(|r| !ignore.contains(&r.name.to_lowercase()));
     rows.sort_by(|a, b| a.status.cmp(&b.status).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    rows
+}
+
+/// Check only the named tracked apps again (any case), e.g. right after one was updated.
+/// Ignored apps are left out. Asks about a pending restart only if an RPM row has an update.
+pub fn recheck_tracked_apps(cfg: &Config, names: &[String]) -> Vec<Row> {
+    let wanted: HashSet<String> = names.iter().map(|n| n.trim().to_lowercase()).collect();
+    let ignore = ignore_set(cfg);
+    let apps: Vec<&App> = tracked(cfg, &ignore).filter(|a| wanted.contains(&a.name.to_lowercase())).collect();
+    if apps.is_empty() {
+        return vec![];
+    }
+    let state = config::load_state().unwrap_or_default();
+    let mut rows = check_apps(&apps, &state, |_| {});
+    if rows.iter().any(|r| r.kind == "rpm" && r.status == Status::Update) {
+        let staged = system::staged_state();
+        note_restart(&mut rows, &staged, &cfg.app);
+    }
     rows
 }
 
@@ -198,7 +328,7 @@ fn unique_names(rows: &mut [Row]) {
 fn check(cfg: &Config, opts: &Opts) -> i32 {
     let tty = std::io::stderr().is_terminal() && !opts.json;
     if tty {
-        eprint!("Checking Flatpak, system, Homebrew, AppImages and {} tracked apps...", cfg.app.len());
+        eprint!("Checking every app on this machine...");
     }
     let rows = collect(cfg, opts.distrobox);
     if tty {
@@ -375,8 +505,15 @@ fn mark(cfg: &Config, name: &str, version: &str) -> Result<(), String> {
 
 /// Download the newest release asset of a tracked app and install it.
 fn get(cfg: &Config, name: &str) -> Result<(), String> {
-    let app = find_app(cfg, name)?;
-    let (Some(repo), Some(suffix)) = (&app.github, &app.asset) else {
+    let app = match find_app(cfg, name) {
+        Ok(app) => app,
+        // Not a tracked app but an AppImage file: update it from the GitHub repo it names inside.
+        Err(_) if name.to_lowercase().ends_with(".appimage") && expand(name).is_file() => return get_appimage_file(&expand(name)),
+        Err(e) => return Err(e),
+    };
+    // An apt repository lists the one file to download; elsewhere `asset` picks it.
+    let suffix = app.asset.clone().or_else(|| app.apt_repo.as_ref().map(|_| ".deb".to_string()));
+    let (Some(repo), Some(suffix)) = (app.github.as_ref().or(app.gitea.as_ref()).or(app.apt_repo.as_ref()), &suffix) else {
         return Err(format!(
             "{} has no `github` and `asset` in sources.toml, so upcheck can't download it.{}",
             app.name,
@@ -397,7 +534,7 @@ fn get(cfg: &Config, name: &str) -> Result<(), String> {
 
     // Fail before downloading if the result couldn't be recorded or found again.
     let state = config::load_state()?;
-    let release = upstream::github(repo)?;
+    let release = app.release()?;
     // Same decision as the report: only an app the check calls up to date is left alone.
     // A file it can't read, an unknown version or a different build gets the download.
     let now = app.check_with(&state, || Ok((release.version.clone(), Some(release.page.clone()))));
@@ -414,10 +551,12 @@ fn get(cfg: &Config, name: &str) -> Result<(), String> {
     config::check_state_writable()?;
     let version = app.normalize(&release.version);
     let suffix_l = suffix.to_lowercase();
-    let asset = release
-        .assets
-        .iter()
-        .find(|a| a.name.to_lowercase().ends_with(&suffix_l))
+    let matching: Vec<&upstream::Asset> = release.assets.iter().filter(|a| a.name.to_lowercase().ends_with(&suffix_l)).collect();
+    // Several match (one per processor): take ours.
+    let asset = (matching.len() > 1)
+        .then(|| pick_appimage(&release.assets, std::env::consts::ARCH).ok().filter(|p| matching.iter().any(|m| m.name == p.name)))
+        .flatten()
+        .or(matching.first().copied())
         .ok_or_else(|| format!("release {} of {repo} has no file ending in \"{suffix}\"", release.version))?;
     let file = Path::new(&asset.name).file_name().ok_or("the release file has no name")?;
     let lower = asset.name.to_lowercase();
@@ -425,10 +564,13 @@ fn get(cfg: &Config, name: &str) -> Result<(), String> {
         "flatpak"
     } else if lower.ends_with(".appimage") {
         "appimage"
+    } else if lower.ends_with(".deb") && app.installed_link.is_some() {
+        "deb"
     } else {
         "other"
     };
     let target = match (kind, &app.installed_appimage) {
+        ("deb", _) => app.installed_link.as_deref().map(expand),
         // Install over the real file if the configured path is a symlink to it.
         ("appimage", Some(p)) => Some(std::fs::canonicalize(expand(p)).unwrap_or_else(|_| expand(p))),
         ("appimage", None) => {
@@ -463,20 +605,16 @@ fn get_into(
     target: Option<&Path>,
     work: &Path,
 ) -> Result<(), String> {
-    let tmp = work.join(file);
-    println!("Downloading {} {version} ({})", app.name, asset.name);
-    util::download_to(&asset.url, &tmp)?;
-    verify(&tmp, asset.sha256.as_deref(), kind)?;
-    match (&asset.sha256, kind) {
-        (Some(_), _) => println!("Checksum matches the one GitHub lists."),
-        (None, "appimage") => println!("GitHub lists no checksum for this file, so only its contents were checked."),
-        (None, "flatpak") => println!("GitHub lists no checksum for this file; Flatpak checks the bundle as it installs."),
-        (None, _) => println!("GitHub lists no checksum for this file, so upcheck could not verify it."),
-    }
-
+    let tmp = fetch(&app.name, version, asset, file, kind, work)?;
     match (kind, target) {
         ("flatpak", _) => {
             let scope = flatpak_scope(app.installed_flatpak.as_deref());
+            // Parallel `upcheck get` downloads can finish together; serialize only the Flatpak install step per scope.
+            let fp_lock_path = config::cache_dir().join(format!("flatpak-install-{}.lock", &scope[2..]));
+            let _fp_lock = std::fs::File::create(&fp_lock_path).ok().map(|f| {
+                let _ = f.lock();
+                f
+            });
             println!("Installing with Flatpak ({})...", &scope[2..]);
             let tmp_s = tmp.to_str().ok_or("cache path is not valid UTF-8")?;
             let status = std::process::Command::new("flatpak")
@@ -492,7 +630,8 @@ fn get_into(
             }
         }
         ("appimage", Some(target)) => {
-            let swap = replace_file(&tmp, target)?;
+            // The download is no longer needed: move it into place rather than copy it.
+            let swap = replace_file_inner(&tmp, target, true)?;
             if let Err(e) = config::save_state_version(&app.name, version, Some(target)) {
                 // Without the record the new file would look like the old version: undo the swap.
                 return Err(format!("couldn't record the new version ({e}); {}", swap.undo(target)));
@@ -502,6 +641,7 @@ fn get_into(
             }
             println!("Installed {}", target.display());
         }
+        ("deb", Some(link)) => install_deb(&tmp, link, version, work)?,
         _ => {
             let keep = config::cache_dir().join(file);
             std::fs::rename(&tmp, &keep).map_err(|e| format!("{}: {e}", keep.display()))?;
@@ -513,9 +653,181 @@ fn get_into(
     Ok(())
 }
 
+/// Unpack a .deb beside the installed copy, then point `link` at it. The folder holding the
+/// installed copy has its version in its name (`claude-desktop-3.6556.2`); the new one gets the new
+/// version. The old folder stays, so an open app keeps working and the link can be moved back.
+fn install_deb(deb: &Path, link: &Path, version: &str, work: &Path) -> Result<(), String> {
+    let failed = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    // The link's own target, not the final file: a package may link inside itself.
+    let target = std::fs::read_link(link).map_err(|e| failed(link, e))?;
+    let (old_dir, inside, new_name) = versioned_dir(&target, version).ok_or_else(|| {
+        format!("{} doesn't point into a folder with a version in its name, so upcheck can't tell where to install", link.display())
+    })?;
+    let parent = old_dir.parent().ok_or("bad install path")?;
+    util::writable_dir(parent)?;
+    let new_dir = parent.join(&new_name);
+    let deb = deb.to_str().ok_or("cache path is not valid UTF-8")?;
+
+    println!("Unpacking...");
+    let member = util::run(30, "ar", &["t", deb])?.lines().map(str::trim).find(|l| l.starts_with("data.tar")).ok_or("the .deb has no files in it")?.to_string();
+    let data = work.join("data.tar");
+    let out = std::fs::File::create(&data).map_err(|e| failed(&data, e))?;
+    let status = std::process::Command::new("ar").args(["p", deb, &member]).stdout(out).status().map_err(|e| format!("could not start ar: {e}"))?;
+    if !status.success() {
+        return Err("couldn't read the .deb".into());
+    }
+    let staging = parent.join(format!(".{new_name}.upcheck-{}", std::process::id()));
+    std::fs::create_dir_all(&staging).map_err(|e| failed(&staging, e))?;
+    let place = || -> Result<(), String> {
+        util::run(300, "tar", &["-xf", &data.to_string_lossy(), "--no-same-owner", "-C", &staging.to_string_lossy()])?;
+        if !staging.join(&inside).is_file() {
+            return Err(format!("the new version has no {}, so nothing was changed", inside.display()));
+        }
+        if new_dir.exists() {
+            return Err(format!("{} already exists. Move it away and try again.", new_dir.display()));
+        }
+        std::fs::rename(&staging, &new_dir).map_err(|e| failed(&new_dir, e))?;
+        // A new link renamed over the old one: there is never a moment without it.
+        let tmp = link.with_file_name(format!(".upcheck-link-{}", std::process::id()));
+        std::os::unix::fs::symlink(new_dir.join(&inside), &tmp).and_then(|_| std::fs::rename(&tmp, link)).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_dir_all(&new_dir);
+            failed(link, e)
+        })
+    };
+    if let Err(e) = place() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+    println!("Installed {}", new_dir.display());
+    println!("Old version kept at {}. Close and reopen the app to use the new one.", old_dir.display());
+    Ok(())
+}
+
+/// Split ".../app-1.2/usr/bin/app" at the folder named with a version:
+/// (".../app-1.2", "usr/bin/app", "app-<version>").
+fn versioned_dir(target: &Path, version: &str) -> Option<(PathBuf, PathBuf, String)> {
+    let dir = target.ancestors().skip(1).find(|d| d.file_name().is_some_and(|n| appimage::version_in_name(&n.to_string_lossy()).is_some()))?;
+    let name = dir.file_name()?.to_string_lossy().into_owned();
+    let new = name.replace(&appimage::version_in_name(&name)?, version);
+    (dir.is_absolute() && new != name && !version.contains('/')).then(|| (dir.to_path_buf(), target.strip_prefix(dir).unwrap_or(target).to_path_buf(), new))
+}
+
+/// Download a release file into `work` and check it. Returns where it landed.
+fn fetch(name: &str, version: &str, asset: &upstream::Asset, file: &std::ffi::OsStr, kind: &str, work: &Path) -> Result<PathBuf, String> {
+    let tmp = work.join(file);
+    println!("Downloading {name} {version} ({})", asset.name);
+    let downloaded_sha = util::download_to_with_sha256(&asset.url, &tmp)?;
+    verify_with_sha(&tmp, asset.sha256.as_deref(), Some(&downloaded_sha), kind)?;
+    match (&asset.sha256, kind) {
+        (Some(_), _) => println!("Checksum matches the published one."),
+        (None, "appimage") => println!("The release lists no checksum for this file, so only its contents were checked."),
+        (None, "flatpak") => println!("The release lists no checksum for this file; Flatpak checks the bundle as it installs."),
+        (None, _) => println!("The release lists no checksum for this file, so upcheck could not verify it."),
+    }
+    Ok(tmp)
+}
+
+/// Update an AppImage that isn't in sources.toml, from the GitHub repo it names inside
+/// (an Electron app's app-update.yml). Installs over the file itself; nothing is recorded,
+/// since the new file states its own version.
+fn get_appimage_file(path: &Path) -> Result<(), String> {
+    // Install over the real file if this is a symlink to it.
+    let target = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let info = appimage::inspect(&target);
+    let name = info.name.clone().unwrap_or_else(|| target.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
+    if let Some(e) = &info.error {
+        return Err(format!("couldn't read {}: {e}", target.display()));
+    }
+    let repo = info.github.ok_or_else(|| {
+        format!(
+            "{} names no GitHub repo inside, so upcheck can't tell where to download it. \
+             Add it to sources.toml with `github`, `asset` and `installed_appimage`.",
+            target.display()
+        )
+    })?;
+    util::writable_dir(target.parent().ok_or("bad install path")?)?;
+
+    let cache = config::cache_dir();
+    std::fs::create_dir_all(&cache).map_err(|e| format!("{}: {e}", cache.display()))?;
+    clean_stale(&cache);
+    // One `get` per file at a time.
+    let safe: String = target.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    let lock_path = cache.join(format!("get-file{safe}.lock"));
+    let lock = std::fs::File::create(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    if lock.try_lock().is_err() {
+        println!("Another `upcheck get` for {} is running; waiting for it...", target.display());
+        lock.lock().map_err(|e| format!("couldn't lock {}: {e}", lock_path.display()))?;
+    }
+
+    let release = upstream::github(&repo)?;
+    let version = util::clean(&release.version);
+    if let Some(installed) = &info.version {
+        if matches!(util::compare(installed, &version), Some(std::cmp::Ordering::Equal | std::cmp::Ordering::Greater)) {
+            println!("{name} is already on {installed} (latest release: {version}). Nothing to do.");
+            return Ok(());
+        }
+    }
+    let asset = pick_appimage(&release.assets, std::env::consts::ARCH)
+        .map_err(|e| format!("release {} of {repo}: {e}", release.version))?;
+    let file = Path::new(&asset.name).file_name().ok_or("the release file has no name")?;
+
+    let work = cache.join(format!("get-{}", std::process::id()));
+    std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+    let result = (|| -> Result<(), String> {
+        let tmp = fetch(&name, &version, asset, file, "appimage", &work)?;
+        let swap = replace_file_inner(&tmp, &target, true)?;
+        if let Some(b) = swap.keep() {
+            println!("Old version kept at {}", b.display());
+        }
+        println!("Installed {}", target.display());
+        println!("{name} is now {version}.");
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&work);
+    result
+}
+
+/// The release's AppImage for this processor: the only one, or the only one named for it.
+fn pick_appimage<'a>(assets: &'a [upstream::Asset], arch: &str) -> Result<&'a upstream::Asset, String> {
+    const ARCHES: &[(&str, &[&str])] = &[
+        ("x86_64", &["x86_64", "x86-64", "amd64", "x64"]),
+        ("aarch64", &["aarch64", "arm64"]),
+        ("arm", &["armhf", "armv7", "arm32"]),
+        ("x86", &["i386", "i686"]),
+    ];
+    let words = |a: &str| ARCHES.iter().find(|(k, _)| *k == a).map(|(_, w)| *w).unwrap_or(&[]);
+    let mine = words(arch);
+    let others: Vec<&str> = ARCHES.iter().filter(|(k, _)| *k != arch).flat_map(|(_, w)| w.iter().copied()).collect();
+    // A name with our own processor in it is never another's (e.g. "x86_64" is not "x86").
+    let names_mine = |n: &str| mine.iter().any(|w| n.contains(w));
+    let names_other = |n: &str| !names_mine(n) && others.iter().any(|w| n.contains(w));
+    let images: Vec<&upstream::Asset> = assets
+        .iter()
+        .filter(|a| a.name.to_lowercase().ends_with(".appimage"))
+        .filter(|a| !names_other(&a.name.to_lowercase()))
+        .collect();
+    let named: Vec<&upstream::Asset> = images.iter().copied().filter(|a| names_mine(&a.name.to_lowercase())).collect();
+    match (images.as_slice(), named.as_slice()) {
+        ([], _) => Err(format!("it has no AppImage for {arch}")),
+        ([one], _) | (_, [one]) => Ok(one),
+        _ => Err(format!(
+            "it has several AppImages ({}), so upcheck can't tell which one is yours. \
+             Add the app to sources.toml with the `asset` ending to download.",
+            images.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
 /// Check a download: its SHA-256 when GitHub lists one; for an AppImage, its header
 /// (a runnable ELF program marked as an AppImage) and that every file inside reads back whole.
+#[cfg_attr(not(test), allow(dead_code))]
 fn verify(path: &Path, sha256: Option<&str>, kind: &str) -> Result<(), String> {
+    verify_with_sha(path, sha256, None, kind)
+}
+
+/// `verify`, with the SHA-256 already worked out while downloading (`None`: read the file for it).
+fn verify_with_sha(path: &Path, sha256: Option<&str>, downloaded_sha: Option<&str>, kind: &str) -> Result<(), String> {
     let mut head = [0u8; 20];
     let n = std::fs::File::open(path)
         .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
@@ -544,9 +856,12 @@ fn verify(path: &Path, sha256: Option<&str>, kind: &str) -> Result<(), String> {
         }
     }
     if let Some(want) = sha256 {
-        let got = util::sha256(path)?;
+        let got = match downloaded_sha {
+            Some(h) => h.to_string(),
+            None => util::sha256(path)?,
+        };
         if got != want {
-            return Err(format!("the download is damaged: SHA-256 is {got}, GitHub lists {want}"));
+            return Err(format!("the download is damaged: SHA-256 is {got}, the release lists {want}"));
         }
     }
     if kind == "appimage" {
@@ -626,14 +941,23 @@ impl Swap {
 
 /// Put `new` at `target` without ever leaving `target` missing or half-written:
 /// copy next to it, make it executable, keep the old file as `.old`, then rename into place.
+#[cfg_attr(not(test), allow(dead_code))]
 fn replace_file(new: &Path, target: &Path) -> Result<Swap, String> {
+    replace_file_inner(new, target, false)
+}
+
+/// `replace_file`. With `move_new`, `new` is moved next to `target` instead of copied
+/// (instant on the same filesystem; copied when it is on another one), so it is gone afterwards.
+fn replace_file_inner(new: &Path, target: &Path, move_new: bool) -> Result<Swap, String> {
     use std::os::unix::fs::PermissionsExt;
     let dir = target.parent().ok_or("bad install path")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let name = target.file_name().ok_or("bad install path")?.to_string_lossy().into_owned();
     let staging = dir.join(format!(".{name}.upcheck-{}", std::process::id()));
     let stage = || -> std::io::Result<()> {
-        std::fs::copy(new, &staging)?;
+        if !move_new || std::fs::rename(new, &staging).is_err() {
+            std::fs::copy(new, &staging)?;
+        }
         std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))?;
         std::fs::File::open(&staging)?.sync_all()
     };
@@ -687,6 +1011,71 @@ mod tests {
         let mut r = Row::new(name, "x");
         r.status = status;
         r
+    }
+
+    #[test]
+    fn finds_the_versioned_folder() {
+        let (old, inside, new) = versioned_dir(Path::new("/h/.local/opt/claude-desktop-3.6556.2/usr/bin/claude-desktop"), "19.1.7").unwrap();
+        assert_eq!(old, Path::new("/h/.local/opt/claude-desktop-3.6556.2"));
+        assert_eq!((inside.to_str().unwrap(), new.as_str()), ("usr/bin/claude-desktop", "claude-desktop-19.1.7"));
+        assert!(versioned_dir(Path::new("/usr/bin/app"), "2.0").is_none());
+        assert!(versioned_dir(Path::new("/o/app-2.0/bin/app"), "2.0").is_none(), "already that version");
+    }
+
+    #[test]
+    fn picks_the_appimage_for_this_processor() {
+        let a = |names: &[&str]| -> Vec<upstream::Asset> {
+            names.iter().map(|n| upstream::Asset { name: n.to_string(), url: String::new(), sha256: None }).collect()
+        };
+        let pick = |names: &[&str], arch: &str| pick_appimage(&a(names), arch).map(|x| x.name.clone());
+        // The only AppImage, even with no processor in its name.
+        assert_eq!(pick(&["app_unpacked.zip", "App_v0.2.4_linux.AppImage"], "x86_64").unwrap(), "App_v0.2.4_linux.AppImage");
+        // One per processor: ours.
+        assert_eq!(pick(&["App-arm64.AppImage", "App-x86_64.AppImage"], "x86_64").unwrap(), "App-x86_64.AppImage");
+        assert_eq!(pick(&["App-arm64.AppImage", "App-x86_64.AppImage"], "aarch64").unwrap(), "App-arm64.AppImage");
+        // Another processor's only build is refused.
+        assert!(pick(&["App-aarch64.AppImage"], "x86_64").is_err());
+        // Two that can't be told apart: ask for an `asset` ending.
+        assert!(pick(&["App.AppImage", "App-debug.AppImage"], "x86_64").is_err());
+        assert!(pick(&["App.zip"], "x86_64").is_err());
+    }
+
+    #[test]
+    fn restart_only_when_the_next_boot_has_the_latest() {
+        let apps = vec![App { name: "ChatGPT".into(), installed_rpm: Some("chatgpt".into()), ..Default::default() }];
+        let row = || {
+            let mut r = Row::new("ChatGPT", "rpm").versions("26.1201.41126-1", "26.1204.51411-1", false);
+            r.fix = Some("sudo rpm-ostree update --uninstall $(rpm -q chatgpt) --install chatgpt".into());
+            r
+        };
+        let staged = |v: &str| system::StagedState {
+            pending: true,
+            staged_rpms: ["chatgpt".to_string()].into(),
+            staged_versions: Some([("chatgpt".to_string(), v.to_string())].into()),
+            repo_rpms: ["chatgpt".to_string()].into(),
+        };
+        // The next boot has the latest: restart.
+        let mut rows = vec![row()];
+        note_restart(&mut rows, &staged("26.1204.51411-1"), &apps);
+        assert!(rows[0].fix.as_deref().unwrap().starts_with("Restart the computer to finish installing 26.1204.51411-1"));
+        // Switched to the repo but staged at the old version: still an update, by rpm-ostree upgrade.
+        let mut rows = vec![row()];
+        note_restart(&mut rows, &staged("26.1201.41126-1"), &apps);
+        assert_eq!(rows[0].fix.as_deref(), Some("sudo rpm-ostree upgrade"));
+        // Warp: its RPM version starts with "v", which the row leaves out.
+        let warp = vec![App { name: "Warp".into(), installed_rpm: Some("warp-terminal".into()), ..Default::default() }];
+        let next = system::StagedState {
+            pending: true,
+            staged_versions: Some([("warp-terminal".to_string(), "v0.2026.12.16.08.18.stable_00-1".to_string())].into()),
+            ..Default::default()
+        };
+        let mut rows = vec![Row::new("Warp", "rpm").versions("v0.2026.12.02.08.21.stable_02-1", "v0.2026.12.16.08.18.stable_00-1", false)];
+        note_restart(&mut rows, &next, &warp);
+        assert!(rows[0].fix.as_deref().unwrap().starts_with("Restart the computer"), "{:?}", rows[0].fix);
+        // Nothing pending, still from a local file: the configured fix stays.
+        let mut rows = vec![row()];
+        note_restart(&mut rows, &system::StagedState::default(), &apps);
+        assert!(rows[0].fix.as_deref().unwrap().contains("--uninstall"));
     }
 
     #[test]

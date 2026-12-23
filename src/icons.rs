@@ -3,10 +3,16 @@
 //! only an AppImage seen for the first time runs `7z`, and its icon is then cached.
 
 use crate::config::{App, cache_dir};
-use crate::util::{expand, home, run};
+use crate::util::{expand, fnv1a, home, run};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
+
+/// `/etc/os-release`, read once per run.
+pub fn os_release() -> &'static str {
+    static OS: OnceLock<String> = OnceLock::new();
+    OS.get_or_init(|| std::fs::read_to_string("/etc/os-release").unwrap_or_default())
+}
 
 /// The value of `key` in the `[Desktop Entry]` group of a .desktop file.
 pub fn desktop_value(text: &str, key: &str) -> Option<String> {
@@ -91,6 +97,9 @@ fn theme_dirs() -> &'static [Dir] {
     static DIRS: OnceLock<Vec<Dir>> = OnceLock::new();
     DIRS.get_or_init(|| {
         let bases = icon_bases();
+        // Each index.theme is read once, though both passes below look at it.
+        let mut texts: HashMap<PathBuf, Option<String>> = HashMap::new();
+        let mut read = |p: PathBuf| texts.entry(p).or_insert_with_key(|p| std::fs::read_to_string(p).ok()).clone();
         let mut order: Vec<String> = vec![];
         let mut queue: Vec<String> = current_theme().into_iter().collect();
         while let Some(t) = queue.first().cloned() {
@@ -99,8 +108,8 @@ fn theme_dirs() -> &'static [Dir] {
                 continue;
             }
             order.push(t.clone());
-            if let Some(index) = bases.iter().find_map(|b| std::fs::read_to_string(b.join(&t).join("index.theme")).ok()) {
-                if let Some(inherits) = ini_value(&index, "Icon Theme", "Inherits") {
+            if let Some(index) = bases.iter().find_map(|b| read(b.join(&t).join("index.theme"))) {
+                if let Some(inherits) = ini_sections(&index).get("Icon Theme").and_then(|g| g.get("Inherits")) {
                     queue.extend(inherits.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty() && s != "hicolor"));
                 }
             }
@@ -111,24 +120,29 @@ fn theme_dirs() -> &'static [Dir] {
             let mut dirs: Vec<Dir> = vec![];
             for base in &bases {
                 let root = base.join(&theme);
-                let Ok(index) = std::fs::read_to_string(root.join("index.theme")) else {
+                let Some(index) = read(root.join("index.theme")) else {
                     // Flatpak's exported hicolor has an index; a base without one adds nothing.
                     continue;
                 };
-                let list = ini_value(&index, "Icon Theme", "Directories").unwrap_or_default();
-                let scaled = ini_value(&index, "Icon Theme", "ScaledDirectories").unwrap_or_default();
+                let groups = ini_sections(&index);
+                let empty = HashMap::new();
+                let head = groups.get("Icon Theme").unwrap_or(&empty);
+                let list = head.get("Directories").copied().unwrap_or_default();
+                let scaled = head.get("ScaledDirectories").copied().unwrap_or_default();
                 for sub in list.split(',').chain(scaled.split(',')).map(str::trim).filter(|s| !s.is_empty()) {
+                    let group = groups.get(sub).unwrap_or(&empty);
+                    let value = |key: &str| group.get(key).copied();
                     // Only folders with app-like icons; skips actions, emblems, status and the like.
-                    let context = ini_value(&index, sub, "Context").unwrap_or_default();
-                    if !["Applications", "Places", "Devices", "MimeTypes", "Categories", ""].contains(&context.as_str()) {
+                    let context = value("Context").unwrap_or_default();
+                    if !["Applications", "Places", "Devices", "MimeTypes", "Categories", ""].contains(&context) {
                         continue;
                     }
-                    let scale: u32 = ini_value(&index, sub, "Scale").and_then(|s| s.parse().ok()).unwrap_or(1);
+                    let scale: u32 = value("Scale").and_then(|s| s.parse().ok()).unwrap_or(1);
                     if scale != 1 || sub.contains("symbolic") {
                         continue;
                     }
-                    let size: u32 = ini_value(&index, sub, "Size").and_then(|s| s.parse().ok()).unwrap_or(0);
-                    let scalable = ini_value(&index, sub, "Type").as_deref() == Some("Scalable") || sub.starts_with("scalable");
+                    let size: u32 = value("Size").and_then(|s| s.parse().ok()).unwrap_or(0);
+                    let scalable = value("Type") == Some("Scalable") || sub.starts_with("scalable");
                     let path = root.join(sub);
                     if path.is_dir() {
                         dirs.push(Dir { path, size, scalable });
@@ -168,6 +182,22 @@ fn ini_value(text: &str, group: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Every group of an ini-style file (index.theme) in one pass: group -> key -> value.
+/// Like `ini_value`, the first value of a key wins, even across repeated groups.
+fn ini_sections(text: &str) -> HashMap<&str, HashMap<&str, &str>> {
+    let mut groups: HashMap<&str, HashMap<&str, &str>> = HashMap::new();
+    let mut current: Option<&str> = None;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            // `ini_value` matches the whole line "[group]", so anything else names no group.
+            current = line.strip_prefix('[').and_then(|l| l.strip_suffix(']'));
+        } else if let (Some(group), Some((k, v))) = (current, line.split_once('=')) {
+            groups.entry(group).or_default().entry(k.trim()).or_insert(v.trim());
+        }
+    }
+    groups
 }
 
 /// Resolve an icon name (or a full path) the way a desktop would, cached for the run.
@@ -220,7 +250,25 @@ fn usable(p: &Path) -> bool {
 // ── Per kind of app ───────────────────────────────────────────────────────────
 
 /// A Flatpak app's exported icon, from the installation it lives in (`user`), else the other one.
+/// Cached for the run, so repeated checks don't stat every size again.
 pub fn flatpak(id: &str, user: bool) -> Option<PathBuf> {
+    static SEEN: OnceLock<RwLock<HashMap<(String, bool), Option<PathBuf>>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(Default::default);
+    let key = (id.to_string(), user);
+    if let Some(hit) = seen.read().ok().and_then(|s| s.get(&key).cloned()) {
+        // A found icon is checked again (one stat): the app may have been removed since.
+        if hit.as_deref().is_none_or(Path::is_file) {
+            return hit;
+        }
+    }
+    let found = flatpak_find(id, user);
+    if let Ok(mut s) = seen.write() {
+        s.insert(key, found.clone());
+    }
+    found
+}
+
+fn flatpak_find(id: &str, user: bool) -> Option<PathBuf> {
     for share in [flatpak_exports(user), flatpak_exports(!user)] {
         let hicolor = share.join("icons/hicolor");
         for size in ["64x64", "scalable", "128x128", "96x96", "48x48", "256x256", "512x512"] {
@@ -235,8 +283,24 @@ pub fn flatpak(id: &str, user: bool) -> Option<PathBuf> {
     None
 }
 
-/// The icon named by an installed RPM's .desktop file.
+/// The icon named by an installed RPM's .desktop file. Cached for the run, so `rpm -ql`
+/// runs once per package.
 pub fn rpm(package: &str) -> Option<PathBuf> {
+    static SEEN: OnceLock<RwLock<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(Default::default);
+    if let Some(hit) = seen.read().ok().and_then(|s| s.get(package).cloned()) {
+        if hit.as_deref().is_none_or(Path::is_file) {
+            return hit;
+        }
+    }
+    let found = rpm_find(package);
+    if let Ok(mut s) = seen.write() {
+        s.insert(package.to_string(), found.clone());
+    }
+    found
+}
+
+fn rpm_find(package: &str) -> Option<PathBuf> {
     let files = run(10, "rpm", &["-ql", package]).ok()?;
     files
         .lines()
@@ -245,14 +309,22 @@ pub fn rpm(package: &str) -> Option<PathBuf> {
         .and_then(|icon| lookup(&icon))
 }
 
-/// Installed .desktop files as (Name, Icon, file stem), read once per run.
-fn desktop_index() -> &'static [(String, String, String)] {
-    static INDEX: OnceLock<Vec<(String, String, String)>> = OnceLock::new();
+/// Installed .desktop files' icons, by lowercase Name and by lowercase file stem, read once per run.
+/// The first file wins, so the user's own entries come before system ones.
+struct DesktopIndex {
+    by_name: HashMap<String, String>,
+    by_stem: HashMap<String, String>,
+    /// `Categories=` by lowercase Name.
+    categories: HashMap<String, String>,
+}
+
+fn desktop_index() -> &'static DesktopIndex {
+    static INDEX: OnceLock<DesktopIndex> = OnceLock::new();
     INDEX.get_or_init(|| {
         let mut dirs = vec![data_home().join("applications")];
         let data = std::env::var("XDG_DATA_DIRS").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
         dirs.extend(data.split(':').filter(|d| d.starts_with('/')).map(|d| Path::new(d).join("applications")));
-        let mut out = vec![];
+        let mut out = DesktopIndex { by_name: HashMap::new(), by_stem: HashMap::new(), categories: HashMap::new() };
         for dir in dirs {
             for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
                 let path = entry.path();
@@ -260,14 +332,23 @@ fn desktop_index() -> &'static [(String, String, String)] {
                     continue;
                 }
                 let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                if let (Some(name), Some(c)) = (desktop_value(&text, "Name"), desktop_value(&text, "Categories")) {
+                    out.categories.entry(name.to_lowercase()).or_insert(c);
+                }
                 if let (Some(name), Some(icon)) = (desktop_value(&text, "Name"), desktop_value(&text, "Icon")) {
                     let stem = path.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
-                    out.push((name.to_lowercase(), icon, stem));
+                    out.by_name.entry(name.to_lowercase()).or_insert_with(|| icon.clone());
+                    out.by_stem.entry(stem).or_insert(icon);
                 }
             }
         }
         out
     })
+}
+
+/// The `Categories=` line of the menu entry with this name.
+pub fn desktop_categories(name: &str) -> Option<String> {
+    desktop_index().categories.get(&name.trim().to_lowercase()).cloned()
 }
 
 /// The icon of an installed app whose menu entry has this name (or file name).
@@ -277,33 +358,38 @@ pub fn by_name(name: &str) -> Option<PathBuf> {
         return None;
     }
     let index = desktop_index();
-    index
-        .iter()
-        .find(|(n, _, _)| *n == want)
-        .or_else(|| index.iter().find(|(_, _, stem)| *stem == want))
-        .and_then(|(_, icon, _)| lookup(icon))
+    index.by_name.get(&want).or_else(|| index.by_stem.get(&want)).and_then(|icon| lookup(icon))
 }
 
 /// An icon for a configured `[[app]]`, trying each place it may be installed.
 pub fn for_app(app: &App) -> Option<PathBuf> {
-    app.installed_flatpak
+    app.icon
         .as_deref()
-        .and_then(|id| flatpak(id, true))
+        .and_then(|i| if i.starts_with('~') { lookup(&expand(i).to_string_lossy()) } else { lookup(i) })
+        .or_else(|| app.installed_flatpak.as_deref().and_then(|id| flatpak(id, true)))
         .or_else(|| app.installed_appimage.as_deref().map(expand).filter(|p| p.is_file()).and_then(|p| appimage(&p)))
         .or_else(|| app.installed_rpm.as_deref().and_then(rpm))
         .or_else(|| by_name(&app.name))
+        .or_else(|| lookup(&icon_name(&app.name)))
+}
+
+/// The usual icon name for an app whose menu entry is called something else:
+/// Claude Desktop's entry is "Claude", its icon "claude-desktop".
+fn icon_name(app: &str) -> String {
+    app.split_whitespace().collect::<Vec<_>>().join("-").to_lowercase()
 }
 
 /// A stand-in for rows that aren't one app: the system image, Homebrew, containers, runtimes.
 pub fn generic(kind: &str) -> Option<PathBuf> {
     let names: Vec<String> = if kind == "system" {
-        let os = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
-        let logo = os.lines().find_map(|l| l.strip_prefix("LOGO=")).map(|l| l.trim_matches('"').to_string());
+        let logo = os_release().lines().find_map(|l| l.strip_prefix("LOGO=")).map(|l| l.trim_matches('"').to_string());
         logo.into_iter().chain(["distributor-logo".to_string(), "system-software-update".to_string()]).collect()
     } else if kind.starts_with("distrobox") {
         vec!["terminal-distrobox-icon".into(), "utilities-terminal".into()]
     } else if kind.starts_with("brew") || kind.starts_with("flatpak") {
         vec!["package-x-generic".into()]
+    } else if kind == "firmware" {
+        vec!["org.freedesktop.fwupd".into(), "org.gnome.Firmware".into()]
     } else {
         vec![]
     };
@@ -312,17 +398,12 @@ pub fn generic(kind: &str) -> Option<PathBuf> {
 
 // ── AppImages ─────────────────────────────────────────────────────────────────
 
-/// A stable 64-bit FNV-1a hash, so cache names stay the same between runs and Rust versions.
-fn fnv(data: &[u8]) -> u64 {
-    data.iter().fold(0xcbf29ce484222325, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3))
-}
-
 /// Cache key for one AppImage file: its path, size and modified time.
 fn cache_key(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
     let key = format!("{}\0{}\0{modified}", path.display(), meta.len());
-    Some(format!("{:016x}", fnv(key.as_bytes())))
+    Some(format!("{:016x}", fnv1a(key.as_bytes())))
 }
 
 /// The AppImage's own icon, read out of it without running it and cached under the upcheck cache.
@@ -400,6 +481,15 @@ mod tests {
         assert_eq!(ini_value(index, "Icon Theme", "Inherits").as_deref(), Some("breeze,hicolor"));
         assert_eq!(ini_value(index, "apps/48", "Size").as_deref(), Some("48"));
         assert_eq!(ini_value(index, "apps/48", "Inherits"), None);
+        let groups = ini_sections(index);
+        assert_eq!(groups["Icon Theme"]["Inherits"], "breeze,hicolor");
+        assert_eq!(groups["apps/48"]["Size"], "48");
+        assert_eq!(groups["apps/48"].get("Inherits"), None);
+        // First value wins, as with `ini_value`, even in a repeated group.
+        let twice = "[a]\nk = 1\nk=2\n[b]\nk=3\n[a]\nk=4\nj=5\nnot a pair\n";
+        let groups = ini_sections(twice);
+        assert_eq!((groups["a"]["k"], groups["a"]["j"], groups["b"]["k"]), ("1", "5", "3"));
+        assert_eq!(ini_value(twice, "a", "k").as_deref(), Some("1"));
     }
 
     #[test]
@@ -441,6 +531,20 @@ mod tests {
         assert_eq!(ext, "png");
         let small = image::load_from_memory(&out).unwrap();
         assert_eq!((small.width(), small.height()), (128, 64));
+    }
+
+    #[test]
+    fn uses_the_configured_icon_first() {
+        assert_eq!(icon_name("Claude  Desktop"), "claude-desktop");
+        let dir = temp("configured");
+        let png = dir.join("x.png");
+        std::fs::write(&png, b"\x89PNG").unwrap();
+        let mut app = App { name: "No Such App 7f3a".into(), icon: Some(png.to_string_lossy().into_owned()), ..Default::default() };
+        assert_eq!(for_app(&app), Some(png));
+        // A missing file falls through to the usual places, here to none.
+        app.icon = Some(dir.join("gone.png").to_string_lossy().into_owned());
+        assert_eq!(for_app(&app), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

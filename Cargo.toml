@@ -6,17 +6,31 @@ description = "Check every app on this machine for updates: Flatpak, AppImages, 
 
 [dependencies]
 async-channel = "2.5"
+flate2 = "1.1"
+futures-util = { version = "0.3", default-features = false }
 gpui-kit = "0.13.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
+jiff = "0.2"
+memchr = "2.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "http2", "gzip", "json", "stream"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["arbitrary_precision"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 toml = "1.2.3"
 toml_edit = "0.25"
+wait-timeout = "0.2"
 
 [dev-dependencies]
 # Headless windows and simulated keys for the window's keyboard tests.
 gpui-kit = { version = "0.13.0", features = ["test-support"] }
 
+[profile.dev]
+# No debug info: keeps target/ small (GPUI builds were 12 GB+)
+debug = 0
+
 [profile.release]
+opt-level = 3
 strip = true
 lto = true
+codegen-units = 1

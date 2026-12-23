@@ -4,7 +4,12 @@
 #   - Flatpak apps (Flathub and other remotes)
 #   - the system image (rpm-ostree / Bazzite)
 #   - Homebrew
-#   - AppImages in `appimage_dirs` that carry their own update info
+#   - AppImages that carry their own update info, in `appimage_dirs` and the usual folders
+#     (~/Applications, ~/AppImages, ~/Downloads, ~/Desktop, ~/bin, ~/.local/bin) or with a menu entry
+#   - packages in running Distrobox containers, and Podman container images
+#   - firmware, Rust, global npm programs, and Proton builds kept by ProtonPlus
+#   - Claude Code, Claude Desktop, Codex, OpenCode, OpenRGB and Android platform tools
+# Any other program in your home folder with a menu entry is listed as having no update source.
 #
 # List here the apps it can't work out alone: apps that don't auto-update,
 # came from a file, or update from a custom website.
@@ -18,10 +23,16 @@
 #     installed_rpm      = "package-name"
 #     installed_file     = "~/path/to/version-file"
 #     installed_version  = "1.2.3"                  # fixed value
+#     installed_link     = "~/.local/bin/app"       # a link whose target has the version in its path
+#     installed_cmd      = "~/bin/app --version"    # a command that prints the version
+#     version_after = "Version="   # with installed_file: the version is the word after this text
 #     version_in = "usr/bin/app"   # with installed_appimage: look for the latest version string in this file
 #   one "where do new versions come from" key:
 #     github    = "owner/repo"                      # latest GitHub release (not a URL)
 #     json_url  = "https://..."  + json_pointer = "/path/to/version"  (starts with /)
+#     gitea     = "codeberg.org/owner/repo"         # latest release on Codeberg or another Gitea site
+#     text_url  = "https://..."                     # a page that holds only the version
+#     apt_repo  = "https://.../Packages" + apt_name = "package"
 #     rpm_repo  = "https://.../$basearch"  (+ rpm_name if it differs from installed_rpm)
 #   optional:
 #     asset = "x86_64.flatpak"   # lets `upcheck get <name>` download and install it from GitHub
@@ -29,6 +40,7 @@
 #     exact = true               # any difference counts as an update (build IDs with hashes)
 #     fix   = "command"          # what to run to update
 #     note  = "text"
+#     icon  = "~/path/to/icon.png"   # or an icon name, if upcheck can't find the app's own
 
 appimage_dirs = ["~/Applications"]
 

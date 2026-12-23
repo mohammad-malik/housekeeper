@@ -1,29 +1,118 @@
-//! Drawing the window, with gpui-component's shadcn-style parts.
+//! The window's frame: sidebar, header, details panel and messages, plus the small parts every
+//! page is drawn with.
 
 use super::logic::*;
 use super::*;
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::form::{Field, Form as FormLayout};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::live_region::LiveRegion;
-use gpui_kit::component::progress::ProgressCircle;
-use gpui_kit::component::radio::RadioGroup;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex};
-
-/// The content column's widest width, so long lines stay readable in a big window.
-const COLUMN: f32 = 880.;
+use gpui_kit::prelude::FluentBuilder as _;
 
 /// Wraps a gpui-kit Lucide icon that the component enum doesn't list.
-fn lucide(name: Lucide) -> Icon {
+pub(super) fn lucide(name: Lucide) -> Icon {
     Icon::new(name)
+}
+
+/// How the window is laid out at its present width.
+#[derive(Clone, Copy)]
+pub(super) struct Layout {
+    /// Room for the sidebar with names; below it the sidebar is icons.
+    pub wide: bool,
+    /// Tabs on top instead of a sidebar.
+    pub narrow: bool,
+    /// Details sit beside the page rather than over it.
+    pub beside: bool,
+    /// The page's own width, and its side padding.
+    pub main: f32,
+    pub pad: f32,
+}
+
+/// Width of the details panel.
+const DETAILS: f32 = 340.;
+
+impl Layout {
+    fn new(window: f32, details: bool) -> Layout {
+        let (wide, narrow) = (window >= 1000., window < 760.);
+        let beside = window >= 1500.;
+        let nav = if wide { 232. } else if narrow { 0. } else { 60. };
+        Layout {
+            wide,
+            narrow,
+            beside,
+            main: window - nav - if details && beside { DETAILS } else { 0. },
+            pad: if wide { 32. } else if narrow { 16. } else { 18. },
+        }
+    }
+}
+
+/// The colours the window draws with.
+#[derive(Clone, Copy)]
+pub(super) struct Colors {
+    pub bg: Hsla,
+    pub side: Hsla,
+    pub card: Hsla,
+    pub hi: Hsla,
+    pub line: Hsla,
+    pub line2: Hsla,
+    pub text: Hsla,
+    pub quiet: Hsla,
+    pub blue: Hsla,
+    pub tint: Hsla,
+    pub ok: Hsla,
+    pub bad: Hsla,
+    pub amber: Hsla,
+}
+
+impl Colors {
+    pub fn of(cx: &App) -> Colors {
+        let c = |v: u32| -> Hsla { gpui_kit::rgb(v).into() };
+        // Every text colour keeps 4.5:1 on every background here.
+        if cx.theme().is_dark() {
+            Colors {
+                bg: c(0x0a0a0a),
+                side: c(0x0e0e0f),
+                card: c(0x131314),
+                hi: c(0x1b1b1d),
+                line: c(0x232325),
+                line2: c(0x3a3a3e),
+                text: c(0xfafafa),
+                quiet: c(0xa1a1a1),
+                blue: c(0x60a5fa),
+                tint: c(0x111a27),
+                ok: c(0x4ade80),
+                bad: c(0xf87171),
+                amber: c(0xfbbf24),
+            }
+        } else {
+            Colors {
+                bg: c(0xffffff),
+                side: c(0xf7f7f8),
+                card: c(0xfafafa),
+                hi: c(0xececee),
+                line: c(0xe4e4e7),
+                line2: c(0xc9c9cf),
+                text: c(0x18181b),
+                quiet: c(0x5f5f68),
+                blue: c(0x1d5fd1),
+                tint: c(0xeaf1fd),
+                ok: c(0x116932),
+                bad: c(0xb91c1c),
+                amber: c(0x85500a),
+            }
+        }
+    }
+}
+
+/// The sidebar icon of a category.
+fn category_icon(i: usize) -> Lucide {
+    [Lucide::Gamepad2, Lucide::Globe, Lucide::Code, Lucide::Play, Lucide::FileText, Lucide::Wrench, Lucide::Cpu][i]
 }
 
 impl Render for Gui {
@@ -32,19 +121,40 @@ impl Render for Gui {
         // focused, and the shortcuts with it: follow_focus hands focus back to the window.
         self.follow_focus(window, cx);
         self.reveal_row(window);
-        let theme = cx.theme();
-        let (bg, fg, border) = (theme.background, theme.foreground, theme.border);
-        let width = window.viewport_size().width;
-        let background = self.background();
-        let header = match self.view {
-            Page::Updates => self.header(&background, width, cx).into_any_element(),
-            Page::Manage => self.manage_header(cx).into_any_element(),
+        self.today = today();
+        // An app that left the list takes its details with it.
+        if !self.rows.is_empty() && self.sel.as_ref().is_some_and(|n| !self.rows.iter().any(|r| r.name == *n)) {
+            self.sel = None;
+        }
+        let c = Colors::of(cx);
+        let lay = Layout::new(window.viewport_size().width / px(1.), self.sel.is_some());
+        let table = self.is_table(cx);
+        let log = self.log_shown(cx);
+        let header = self.header(lay, cx).into_any_element();
+        let scroll = if log { self.log_scroll.clone() } else { self.scroll.clone() };
+        let area = div().id(if log { "log" } else { "body" }).size_full().overflow_y_scroll().track_scroll(&scroll).pb_6();
+        let area = if table {
+            area.child(self.table(lay, cx))
+        } else {
+            let area = area.px(px(lay.pad));
+            match self.view {
+                // The log's entries are the scroll area's own children, so it can jump to one.
+                Page::Activity => area.children(self.activity(cx)),
+                Page::Manage => area.child(self.manage_body(cx)),
+                _ => area.child(self.board(lay, cx)),
+            }
         };
-        let body = match self.view {
-            Page::Updates => self.body(&background, width, cx).into_any_element(),
-            Page::Manage => self.manage_body(window, cx).into_any_element(),
-        };
-        v_flex()
+        let main = v_flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .child(div().px(px(lay.pad)).pt(px(if lay.narrow { 14. } else { 22. })).pb_4().child(header))
+            .when(table, |d| d.child(self.table_head(lay, cx)))
+            .child(div().relative().flex_1().min_h_0().child(area).vertical_scrollbar(&scroll))
+            .when(table, |d| d.child(key_bar(lay, cx)));
+        let details = self.details(lay, cx);
+        let frame = div()
             .id("upcheck")
             .key_context(CONTEXT)
             .track_focus(&self.focus)
@@ -56,1034 +166,676 @@ impl Render for Gui {
             .on_action(cx.listener(Self::on_page_down))
             .on_action(cx.listener(Self::on_top))
             .on_action(cx.listener(Self::on_bottom))
+            .on_key_down(cx.listener(Self::on_key))
+            .relative()
+            .flex()
             .size_full()
-            .bg(bg)
-            .text_color(fg)
-            .text_sm()
-            .child(div().w_full().border_b_1().border_color(border).child(column().px_6().pt_5().pb_4().child(header)))
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .child(div().id("body").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(column().px_6().py_5().child(body)))
-                    .vertical_scrollbar(&self.scroll),
-            )
-            // On both pages, so a running update stays in sight while managing apps.
-            .when(!self.log.is_empty(), |this| {
-                this.child(
-                    div()
-                        .w_full()
-                        .border_t_1()
-                        .border_color(border)
-                        .track_focus(&self.log_handle)
-                        .child(column().px_6().py_2().child(self.log_panel(window, cx))),
-                )
-            })
+            .bg(c.bg)
+            .text_color(c.text)
+            .text_sm();
+        let frame = if lay.narrow { frame.flex_col().child(self.tabs(cx)) } else { frame.child(self.sidebar(lay, cx)) };
+        frame.child(main).children(details).children(self.toast_view(cx)).when(self.confirm_restart, |d| d.child(self.restart_question(cx)))
     }
-}
-
-/// A centred column no wider than `COLUMN`.
-fn column() -> Div {
-    div().w_full().max_w(px(COLUMN)).mx_auto()
-}
-
-/// Green for "done" text: the theme's in dark mode, a darker one on white so it reads (4.5:1).
-fn ok_color(cx: &App) -> Hsla {
-    let theme = cx.theme();
-    if theme.is_dark() { theme.success } else { gpui_kit::rgb(0x15803d).into() }
-}
-
-/// Red for failure text: the theme's in dark mode, a darker one on white so it reads (4.5:1).
-fn bad_color(cx: &App) -> Hsla {
-    let theme = cx.theme();
-    if theme.is_dark() { theme.danger } else { gpui_kit::rgb(0xb91c1c).into() }
-}
-
-/// A one-line result of the last change (an app ticked, an editor opened), read out when it changes.
-fn note_line(failed: bool, note: String, cx: &App) -> Div {
-    let theme = cx.theme();
-    let (icon, color) = if failed { (IconName::CircleAlert, bad_color(cx)) } else { (IconName::CircleCheck, ok_color(cx)) };
-    h_flex()
-        .gap_2()
-        .items_start()
-        .child(Icon::new(icon).size(px(16.)).flex_shrink_0().mt_0p5().text_color(color))
-        .child(LiveRegion::new("manage-note", note).flex_1().min_w_0().text_color(if failed { color } else { theme.muted_foreground }))
-}
-
-/// Grey text on a tinted background (a pill, the log panel, the error banner): the theme's muted
-/// grey in dark mode, a darker one in light mode so it keeps 4.5:1 on the tint.
-fn quiet_color(cx: &App) -> Hsla {
-    let theme = cx.theme();
-    if theme.is_dark() { theme.muted_foreground } else { gpui_kit::rgb(0x525252).into() }
-}
-
-/// The accent for the version an update brings: the theme's blue, darker in light mode (4.5:1 on a pill).
-fn accent_color(cx: &App) -> Hsla {
-    let theme = cx.theme();
-    if theme.is_dark() { theme.blue } else { gpui_kit::rgb(0x1d4ed8).into() }
-}
-
-/// Small grey text.
-fn muted(text: impl Into<SharedString>, cx: &App) -> Div {
-    div().text_xs().text_color(cx.theme().muted_foreground).child(text.into())
 }
 
 impl Gui {
+    // ── Sidebar ───────────────────────────────────────────────────────────────
+
+    /// Updates still to come, in one category or in all.
+    fn pending(&self, category: Option<usize>) -> usize {
+        self.rows.iter().filter(|r| category.is_none_or(|c| self.category(r) == c) && self.stage(r).pending()).count()
+    }
+
+    fn failures(&self) -> usize {
+        self.jobs.values().filter(|j| matches!(j, Job::Failed { .. })).count()
+    }
+
+    /// One line of the sidebar, or one tab. `label` shows only when there is room for it.
+    fn nav_item(&self, page: Page, icon: Option<Lucide>, label: &'static str, show_label: bool, cx: &mut Context<Self>) -> AnyElement {
+        let c = Colors::of(cx);
+        let (n, color, what) = match page {
+            Page::Updates => (self.pending(None), c.blue, "update"),
+            Page::Category(i) => (self.pending(Some(i)), c.blue, "update"),
+            Page::Activity => (self.failures(), c.bad, "failure"),
+            _ => (0, c.blue, ""),
+        };
+        let on = self.view == page && self.query(cx).is_empty();
+        let progress = if page == Page::Updates { self.progress() } else { None };
+        let name = if n > 0 { format!("{label}, {}", plural(n, what)) } else { label.to_string() };
+        h_flex()
+            .id(SharedString::from(format!("nav-{label}")))
+            .role(gpui_kit::accesskit::Role::Button)
+            .aria_label(name)
+            .aria_selected(on)
+            .tab_index(0)
+            .relative()
+            .flex_none()
+            .h(px(34.))
+            .gap(px(if show_label && icon.is_none() { 7. } else { 10. }))
+            .px(px(if show_label { 10. } else { 6. }))
+            .when(!show_label, |d| d.justify_center().min_w(px(36.)))
+            .rounded_lg()
+            .border_1()
+            .border_color(gpui_kit::transparent_black())
+            .cursor_pointer()
+            .text_color(if on { c.text } else { c.quiet })
+            .when(on, |d| d.bg(c.hi))
+            .when(!on, |d| d.hover(|s| s.bg(c.card).text_color(c.text)))
+            .focus_visible(|s| s.border_color(c.blue))
+            .when(!show_label, |d| d.tooltip(tip(label)))
+            .on_click(cx.listener(move |this, _, window, cx| this.set_page(page, window, cx)))
+            .when_some(icon, |d, i| d.child(lucide(i).size(px(16.)).flex_shrink_0()))
+            .when(show_label, |d| d.child(div().whitespace_nowrap().when(icon.is_some(), |d| d.flex_1()).child(label)))
+            .when(n > 0, |d| d.child(div().text_xs().font_semibold().text_color(color).child(n.to_string())))
+            .when_some(progress, |d, f| {
+                d.child(
+                    div().absolute().left(px(8.)).right(px(8.)).bottom(px(1.)).h(px(2.)).rounded_full().bg(c.line2).child(div().h_full().rounded_full().bg(c.blue).w(relative(f.max(0.04)))),
+                )
+            })
+            .test_support()
+            .into_any_element()
+    }
+
+    fn sidebar(&self, lay: Layout, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let c = Colors::of(cx);
+        let wide = lay.wide;
+        let mut nav = v_flex()
+            .id("nav")
+            .h_full()
+            .flex_none()
+            .w(px(if wide { 232. } else { 60. }))
+            .px(px(if wide { 10. } else { 7. }))
+            .py_3()
+            .gap_0p5()
+            .overflow_y_scroll()
+            .border_r_1()
+            .border_color(c.line)
+            .bg(c.side);
+        if wide {
+            nav = nav.child(div().pb_2().child(self.search_box(cx)));
+        }
+        nav = nav.child(self.nav_item(Page::Updates, Some(Lucide::Download), "Updates", wide, cx)).child(self.nav_item(Page::All, Some(Lucide::LayoutGrid), "All apps", wide, cx));
+        nav = if wide { nav.child(div().px(px(10.)).pt_3().pb_1().text_xs().text_color(c.quiet).child("Categories")) } else { nav.child(div().h_2().flex_none()) };
+        for (i, name) in crate::category::ALL.into_iter().enumerate() {
+            nav = nav.child(self.nav_item(Page::Category(i), Some(category_icon(i)), name, wide, cx));
+        }
+        nav.child(div().flex_1().min_h_2())
+            .child(self.nav_item(Page::Activity, Some(Lucide::Activity), "Activity", wide, cx))
+            .child(self.nav_item(Page::Manage, Some(Lucide::SlidersHorizontal), "Manage apps", wide, cx))
+    }
+
+    /// The sidebar of a narrow window: tabs along the top, categories in a menu.
+    fn tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let c = Colors::of(cx);
+        let current = if let Page::Category(i) = self.view { Some(i) } else { None };
+        let counts: Vec<usize> = (0..crate::category::ALL.len()).map(|i| self.pending(Some(i))).collect();
+        let gui = cx.entity();
+        let categories = Button::new("categories")
+            .ghost()
+            .label(current.map_or("Categories", |i| crate::category::ALL[i]))
+            .when(current.is_none(), |b| b.text_color(c.quiet))
+            .dropdown_caret(true)
+            .dropdown_menu(move |mut menu, _, _| {
+                for (i, name) in crate::category::ALL.into_iter().enumerate() {
+                    let gui = gui.clone();
+                    let label = if counts[i] > 0 { format!("{name} ({})", counts[i]) } else { name.to_string() };
+                    menu = menu.item(
+                        PopupMenuItem::new(label).checked(current == Some(i)).on_click(move |_, window, cx| gui.update(cx, |g, cx| g.set_page(Page::Category(i), window, cx))),
+                    );
+                }
+                menu
+            });
+        h_flex()
+            .flex_none()
+            .w_full()
+            .gap_1()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(c.line)
+            .bg(c.side)
+            .child(self.nav_item(Page::Updates, None, "Updates", true, cx))
+            .child(self.nav_item(Page::All, None, "All apps", true, cx))
+            .child(categories)
+            .child(div().flex_1())
+            .child(self.nav_item(Page::Activity, Some(Lucide::Activity), "Activity", false, cx))
+            .child(self.nav_item(Page::Manage, Some(Lucide::SlidersHorizontal), "Manage apps", false, cx))
+    }
+
+    fn search_box(&self, cx: &App) -> impl IntoElement + use<> {
+        let quiet = Colors::of(cx).quiet;
+        Input::new(&self.search).cleanable(true).prefix(Icon::new(IconName::Search).size(px(15.)).text_color(quiet)).aria_label("Search apps")
+    }
+
     // ── Header ────────────────────────────────────────────────────────────────
 
-    fn header(&self, background: &[Work], width: Pixels, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme().clone();
-        let open = |r: &&Row| self.jobs.get(&r.name) != Some(&Job::Done);
-        let pending = self.rows.iter().filter(|r| r.status == Status::Update).filter(open).count();
-        let missing = self.rows.iter().filter(|r| r.status == Status::NotInstalled).filter(open).count();
-        // Apps whose update status we couldn't confirm.
-        let unverified = self.rows.iter().filter(|r| r.partial || matches!(r.status, Status::Error | Status::Unknown | Status::NoSource)).count();
-        let first_check = self.checking && self.rows.is_empty() && self.error.is_none();
-        let busy = self.busy();
+    fn header(&self, lay: Layout, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let c = Colors::of(cx);
+        let (table, query) = (self.is_table(cx), self.query(cx));
+        let shown = self.shown(cx);
+        // Counts are for the page, whatever status button is pressed.
+        let pool = if table { self.pool(cx) } else { shown.clone() };
+        let pending = pool.iter().filter(|(_, s)| s.pending()).count();
+        let ready = pool.iter().filter(|(_, s)| *s == Stage::Ready).count();
+        let (busy, checking) = (self.busy(), self.checking);
+        // Rows streaming in during the very first check are still part of it.
+        let first_check = checking && self.error.is_none() && (self.rows.is_empty() || self.checked_at.is_none());
         // Re-checking right after updates ran: confirming they took.
-        let verifying = self.checking && !first_check && !busy && self.jobs.values().any(|j| *j == Job::Done);
-        let rechecking = self.checking && !first_check && !busy && !verifying;
-        let failed = self.jobs.values().filter(|j| matches!(j, Job::Failed { .. })).count();
-        let is_install = |name: &str| self.rows.iter().any(|r| r.name == name && r.status == Status::NotInstalled);
-        let current = self.jobs.iter().find(|(_, j)| **j == Job::Running).map(|(n, _)| n.clone()).unwrap_or_default();
-        let doing = if is_install(&current) { "Installing" } else { "Updating" };
+        let verifying = checking && !first_check && !busy && self.jobs.values().any(|j| *j == Job::Done);
+        let title = if !query.is_empty() {
+            "Search"
+        } else {
+            match self.view {
+                Page::Updates => "Updates",
+                Page::All => "All apps",
+                Page::Category(i) => crate::category::ALL[i],
+                Page::Activity => "Activity",
+                Page::Manage => "Manage apps",
+            }
+        };
+        let app_page = table || self.view == Page::Updates;
         let (done, all) = self.batch;
-        // While a batch runs, the tile is a ring that fills as apps finish.
-        let progress = (busy && all > 1).then(|| done as f32 / all as f32);
-
-        enum Tile {
-            Spin,
-            Ring(f32),
-            Icon(Icon),
-        }
-        let accent = theme.primary;
-        let (tile, tile_bg, tile_fg) = if let Some(f) = progress {
-            (Tile::Ring(f), theme.secondary, accent)
-        } else if first_check || verifying || rechecking || busy {
-            (Tile::Spin, theme.secondary, theme.muted_foreground)
-        } else if self.error.is_some() {
-            (Tile::Icon(Icon::new(IconName::TriangleAlert)), theme.danger.opacity(0.12), bad_color(cx))
-        } else if pending > 0 {
-            (Tile::Icon(lucide(Lucide::Download)), theme.primary, theme.primary_foreground)
-        } else if missing > 0 {
-            (Tile::Icon(Icon::new(IconName::Plus)), theme.secondary, theme.muted_foreground)
-        } else if unverified > 0 {
-            (Tile::Icon(Icon::new(IconName::Check)), theme.secondary, theme.muted_foreground)
-        } else {
-            (Tile::Icon(Icon::new(IconName::Check)), theme.success.opacity(0.14), ok_color(cx))
-        };
-        let title = if first_check {
-            "Checking for updates…".to_string()
-        } else if busy {
-            if all > 1 { "Updating apps…".to_string() } else { format!("{doing}…") }
+        let when = if first_check {
+            "checking for updates…".to_string()
         } else if verifying {
-            "Verifying updates…".to_string()
-        } else if rechecking {
-            "Checking again…".to_string()
-        } else if self.error.is_some() {
-            "Couldn't check for updates".to_string()
-        } else if pending > 0 {
-            format!("Update{} available", if pending == 1 { "" } else { "s" })
-        } else if missing > 0 {
-            format!("{} not installed", plural(missing, "app"))
-        } else if unverified > 0 {
-            "No updates found".to_string()
+            "making sure the new versions are in place…".to_string()
+        } else if checking {
+            "checking again…".to_string()
         } else {
-            "Everything is up to date".to_string()
+            self.checked_at.as_ref().map(|t| format!("checked at {t}")).unwrap_or_else(|| "nothing was checked".into())
         };
-        let total = self.rows.len();
-        let t = self.checked_at.clone().unwrap_or_default();
-        let subtitle = if busy {
-            format!("{doing} {}…", elide(&current, 28))
-        } else if verifying {
-            "Making sure the new versions are in place".to_string()
-        } else if rechecking {
-            "Looking at every app again".to_string()
-        } else if first_check {
-            "Looking at Flatpak, the system image, Homebrew, AppImages and tracked apps".to_string()
-        } else if self.error.is_some() {
-            if self.checked_at.is_some() { format!("The list below is from {t}.") } else { "Nothing was checked.".to_string() }
-        } else if unverified > 0 {
-            format!("{} of {} checked at {t}", total - unverified, plural(total, "app"))
-        } else if pending == 0 && missing == 0 {
-            format!("Last checked at {t}")
+        let updates = if pending == 0 { "no updates".to_string() } else { plural(pending, "update") };
+        let sub = if !app_page {
+            if self.view == Page::Manage { "Untick an app to stop checking it" } else { "What upcheck did since it was opened" }.to_string()
+        } else if first_check && pool.is_empty() {
+            capital(&when)
+        } else if !query.is_empty() {
+            format!("{} matching “{}”", plural(pool.len(), "app"), self.search.read(cx).value().trim())
+        } else if table {
+            format!("{}, {updates} · {when}", plural(pool.len(), "app"))
+        } else if busy && all > 0 {
+            format!("{}, installing {} of {all} · {when}", capital(&updates), (done + 1).min(all))
+        } else if ready > 0 {
+            format!("{}, {ready} ready to install · {when}", capital(&updates))
         } else {
-            format!("{} checked at {t}", plural(total, "app"))
+            format!("{} · {when}", capital(&updates))
         };
-        // Failures stay in the header, in red and first, so a long line can't push them out of view.
-        let failed_text = (failed > 0).then(|| match self.jobs.iter().find(|(_, j)| matches!(j, Job::Failed { .. })) {
-            Some((n, _)) if failed == 1 && is_install(n) => "1 install failed".to_string(),
-            _ => format!("{} failed", plural(failed, "update")),
-        });
-        let n = background.len();
-        // One app to run: its row's own button is the primary one, so the header needs none.
-        // A broken config makes every `upcheck get` fail, so offer no update buttons over its stale rows.
-        let header_primary = n > 1 && !busy && self.error.is_none();
-        let narrow = width < px(if header_primary || busy { 740. } else { 680. });
+        // Failures come first, in red, so a long line can't push them out of view.
+        let failed = self.failures();
+        let failed = (app_page && failed > 0).then(|| format!("{} failed", plural(failed, "update")));
 
-        let tile_el = div().size(px(44.)).flex_shrink_0().rounded_lg().bg(tile_bg).flex().items_center().justify_center().map(|d| match tile {
-            Tile::Spin => d.child(Spinner::new().color(tile_fg)),
-            Tile::Ring(f) => d.child(ProgressCircle::new("batch").value(f.max(0.04) * 100.).color(tile_fg).size(px(22.)).accessibility_label(format!("{done} of {all} done"))),
-            Tile::Icon(i) => d.child(i.size(px(20.)).text_color(tile_fg)),
-        });
-
-        let bad = bad_color(cx);
         let titles = v_flex()
             .flex_1()
             .min_w_0()
-            .gap_0p5()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .min_w_0()
-                    .child(LiveRegion::new("title", title).text_lg().font_semibold().truncate())
-                    .when(pending > 0 && !first_check && !busy && self.error.is_none(), |d| {
-                        d.child(Tag::primary().rounded_full().child(pending.to_string()))
-                    }),
-            )
+            .child(LiveRegion::new("title", title).text_size(px(if lay.narrow { 18. } else { 24. })).line_height(relative(1.3)).font_semibold().truncate())
             .child(
                 h_flex()
                     .min_w_0()
-                    .text_color(theme.muted_foreground)
-                    .when_some(failed_text, |d, f| {
-                        d.child(LiveRegion::new("failed-count", f).flex_shrink_0().font_medium().text_color(bad)).child(div().flex_shrink_0().px_1p5().child("·"))
-                    })
-                    .child(LiveRegion::new("subtitle", subtitle).min_w_0().truncate()),
+                    .text_size(px(13.))
+                    .text_color(c.quiet)
+                    .when_some(failed, |d, f| d.child(LiveRegion::new("failed-count", f).flex_shrink_0().text_color(c.bad)).child(div().flex_shrink_0().px_1p5().child("·")))
+                    .child(LiveRegion::new("subtitle", sub).min_w_0().truncate()),
             );
 
-        // Buttons on the right, in reading order for Tab.
-        let checking = self.checking;
-        let check_tip = if busy {
-            "Available when the updates finish."
-        } else if checking {
-            "Checking for updates…"
-        } else {
-            "Check every app again (F5)"
-        };
-        let check = (!first_check).then(|| {
-            Button::new("check-again")
-                .outline()
-                .icon(IconName::RefreshCw)
-                .when(!narrow, |b| b.label(if checking { "Checking…" } else { "Check again" }))
-                .loading(checking)
-                .disabled(busy)
-                .tooltip(check_tip)
-                .accessibility_label(if checking { "Checking for updates" } else { "Check again" })
-                .on_click(cx.listener(|this, _, _, cx| this.check_again(cx)))
-        });
-        let primary = header_primary.then(|| {
-            let label = if n == pending { "Update all".to_string() } else { format!("Update {}", plural(n, "app")) };
-            let password = if background.iter().any(|t| t.admin) { " Asks for your password once." } else { "" };
+        let mut actions = h_flex().flex_shrink_0().gap_2();
+        if app_page && !first_check {
+            let tip = if busy {
+                "Available when the updates finish."
+            } else if checking {
+                "Checking for updates…"
+            } else {
+                "Check every app again (F5)"
+            };
+            actions = actions.child(
+                Button::new("check-again")
+                    .outline()
+                    .icon(IconName::RefreshCw)
+                    .when(!lay.narrow, |b| b.label(if checking { "Checking…" } else { "Check again" }))
+                    .loading(checking)
+                    .disabled(busy)
+                    .tooltip(tip)
+                    .accessibility_label(if checking { "Checking for updates" } else { "Check again" })
+                    .on_click(cx.listener(|this, _, _, cx| this.check_again(cx))),
+            );
+        }
+        // A broken config makes every `upcheck get` fail, so offer no update button over its stale rows.
+        let work = self.background(&shown);
+        if app_page && !work.is_empty() && self.error.is_none() {
+            let n = work.len();
+            let password = if work.iter().any(|t| t.admin) { " Asks for your password once." } else { "" };
             let hover = if checking {
                 "Available when the check finishes.".to_string()
-            } else if n == pending {
-                format!("Runs every update here, one after another.{password}")
             } else {
-                let rest = pending.saturating_sub(n);
-                let others = if rest == 1 {
-                    "The other one needs a download page or a terminal, so it keeps its own button.".to_string()
-                } else {
-                    format!("The other {rest} need a download page or a terminal, so they keep their own buttons.")
-                };
-                format!("Runs {} here.{password} {others}", plural(n, "update"))
+                format!("Runs {} here, side by side where possible.{password}", plural(n, "update"))
             };
-            let tasks = background.to_vec();
-            Button::new("update-all")
-                .primary()
-                .icon(lucide(Lucide::Download))
-                .label(label)
-                .disabled(checking)
-                .tooltip(hover)
-                .on_click(cx.listener(move |this, _, window, cx| this.start_jobs(tasks.clone(), window, cx)))
-        });
-        let count = progress.map(|_| format!("{} of {all}", (done + 1).min(all)));
-        let actions = h_flex()
-            .flex_shrink_0()
-            .gap_2()
-            .when_some(count, |d, c| d.child(div().font_medium().text_color(theme.muted_foreground).child(c)))
-            .children(check)
-            .children(primary);
-
-        let containers = self.containers;
-        let distrobox = Switch::new("distrobox")
-            .checked(containers)
-            .label("Include Distrobox containers")
-            .disabled(busy)
-            .tooltip(if busy {
-                "Available when the updates finish."
-            } else {
-                "Also checks the apps inside your Distrobox containers. Starts stopped containers, so the check takes longer."
-            })
-            .on_change(cx.listener(|this, on: &bool, _, cx| {
-                this.containers = *on;
-                this.start_check(cx);
-            }));
-
-        v_flex()
-            .gap_4()
-            .child(h_flex().gap_4().child(tile_el).child(titles).child(actions))
-            .child(
-                h_flex()
-                    .justify_between()
-                    .child(div().text_color(theme.muted_foreground).child(distrobox))
-                    .child(
-                        Button::new("manage")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Settings2)
-                            .label("Manage apps")
-                            .tooltip("Choose which apps are checked, or add one")
-                            .on_click(cx.listener(|this, _, window, cx| this.set_page(Page::Manage, window, cx))),
-                    ),
-            )
-    }
-
-    // ── Updates list ──────────────────────────────────────────────────────────
-
-    fn body(&self, background: &[Work], width: Pixels, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme().clone();
-        let mut out = v_flex().gap_6();
-        if let Some(e) = self.error.clone() {
-            // "Edit tracked apps" says here whether an editor opened.
-            let note = self.manage_note.clone().map(|(failed, n)| note_line(failed, n, cx));
-            out = out.child(v_flex().gap_3().child(error_banner(&e, cx)).children(note));
-        }
-        if self.checking && self.rows.is_empty() {
-            if self.error.is_none() {
-                out = out.child(skeleton(cx));
-            }
-            return out;
-        }
-        if self.rows.is_empty() {
-            return out;
-        }
-        let solo = self.solo(background);
-        let rows = self.rows.clone();
-        let attention = rows.iter().any(|r| r.status != Status::UpToDate);
-        if !attention && self.error.is_none() {
-            let sub = if rows.len() == 1 { "Your app has the latest version.".to_string() } else { format!("All {} apps have the latest version.", rows.len()) };
-            out = out.child(
-                v_flex()
-                    .items_center()
-                    .gap_3()
-                    .py_8()
-                    .child(
-                        div()
-                            .size(px(56.))
-                            .rounded_full()
-                            .bg(theme.success.opacity(0.14))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(Icon::new(IconName::Check).size(px(26.)).text_color(ok_color(cx))),
-                    )
-                    .child(div().text_color(theme.muted_foreground).child(sub)),
+            let label = if busy { format!("Update {n} more") } else if n == 1 { "Update 1 app".into() } else { format!("Update all {n}") };
+            actions = actions.child(
+                Button::new("update-all")
+                    .primary()
+                    .label(label)
+                    .disabled(checking)
+                    .tooltip(hover)
+                    .on_click(cx.listener(move |this, _, window, cx| this.start_jobs(work.clone(), window, cx))),
             );
         }
-
-        let sections = [
-            (Status::Update, "Updates", ""),
-            (Status::NotInstalled, "Not installed", ""),
-            (Status::Unknown, "Installed version unknown", "upcheck can't read which version is installed."),
-            (Status::NoSource, "No update source", "Add a source under “Manage apps” to check these."),
-            (Status::Error, "Couldn't check", ""),
-        ];
-        let narrow = width < px(720.);
-        for (status, title, hint) in sections {
-            let list: Vec<&Row> = rows.iter().filter(|r| r.status == status).collect();
-            if list.is_empty() {
-                continue;
-            }
-            // When every row says the same thing (say, a rate limit), say it once.
-            let shared = list.len() > 1 && list[0].note.is_some() && list.iter().all(|r| r.note == list[0].note);
-            let any_note = list.iter().any(|r| r.note.is_some());
-            let hint = match &list[0].note {
-                // "No update source" always says how to add one.
-                Some(n) if shared && status == Status::NoSource => format!("{n} {hint}"),
-                Some(n) if shared => n.clone(),
-                _ if any_note && status != Status::NoSource => String::new(),
-                _ => hint.to_string(),
-            };
-            let count = if status == Status::Update { 0 } else { list.len() };
-            // One action column per section, as wide as its widest button, so versions line up.
-            // In a narrow window each row fits only what it shows now.
-            let slot = list.iter().map(|r| self.slot_width(r, !narrow)).fold(0.0, f32::max);
-            let items: Vec<AnyElement> = list
-                .iter()
-                .map(|r| {
-                    let slot = if narrow { self.slot_width(r, false) } else { slot };
-                    self.row(r, false, !shared, slot, narrow, solo.as_deref() == Some(r.name.as_str()), cx).into_any_element()
-                })
-                .collect();
-            out = out.child(v_flex().gap_2().child(section_header(title, count, &hint, cx)).child(card(items, cx)));
+        if !app_page && self.view == Page::Manage {
+            actions = actions.child(
+                Button::new("edit-raw")
+                    .outline()
+                    .icon(IconName::ExternalLink)
+                    .label("Edit raw…")
+                    .tooltip(config_tip())
+                    .accessibility_label("Edit sources.toml in a text editor")
+                    .on_click(cx.listener(|this, _, _, cx| this.edit_raw(cx))),
+            );
         }
-
-        let ok: Vec<&Row> = rows.iter().filter(|r| r.status == Status::UpToDate).collect();
-        if !ok.is_empty() {
-            // Open by default when there's nothing else to look at.
-            let open = self.show_ok.unwrap_or(!attention);
-            // With nothing else to show, the header already says "up to date": don't say it again.
-            let title = if attention { "Up to date" } else { "Your apps" };
-            let n = ok.len();
-            let toggle = move |this: &mut Gui, _: &ClickEvent, _: &mut Window, cx: &mut Context<Gui>| {
-                this.show_ok = Some(!open);
-                cx.notify();
-            };
-            let label = format!("{} the {} that {} up to date", if open { "Hide" } else { "Show" }, plural(n, "app"), if n == 1 { "is" } else { "are" });
-            let head = h_flex()
-                .id("uptodate-head")
-                .gap_3()
-                .px_4()
-                .py_3()
-                .cursor_pointer()
-                .hover(|s| s.bg(theme.secondary.opacity(0.6)))
-                .on_click(cx.listener(toggle))
-                .child(Icon::new(IconName::CircleCheck).size(px(18.)).text_color(ok_color(cx)))
-                .child(div().font_medium().child(title))
-                .child(Tag::secondary().rounded_full().child(n.to_string()))
-                .child(div().flex_1())
-                .child(
-                    Button::new("uptodate-toggle")
-                        .ghost()
-                        .small()
-                        .label(if open { "Hide" } else { "Show" })
-                        .icon(if open { IconName::ChevronDown } else { IconName::ChevronRight })
-                        .accessibility_label(label)
-                        .on_click(cx.listener(toggle)),
-                );
-            let mut items = vec![head.into_any_element()];
-            if open {
-                items.extend(ok.iter().map(|r| self.row(r, true, false, 0.0, narrow, false, cx).into_any_element()));
-            }
-            out = out.child(card(items, cx));
+        if !app_page && self.view == Page::Activity && !self.log.is_empty() {
+            actions = actions.child(self.copy_log(cx));
         }
-        out
+        v_flex().gap_3().child(h_flex().gap_4().child(titles).child(actions)).when(!lay.wide, |d| d.child(self.search_box(cx)))
     }
 
-    /// What the action column shows: a button (`None` colour) or a job's state.
-    fn action_view(&self, row: &Row) -> Option<(ActionLook, String)> {
-        if matches!(row.status, Status::UpToDate | Status::Error) {
-            return None;
-        }
-        // A broken config makes these rows stale and every `upcheck get` fail: show only jobs already under way.
-        if self.error.is_some() && !self.jobs.get(&row.name).is_some_and(Job::active) {
-            return None;
-        }
-        let install = row.status == Status::NotInstalled;
-        match self.jobs.get(&row.name) {
-            Some(Job::Queued) => Some((ActionLook::Waiting, "Waiting…".into())),
-            Some(Job::Running) => Some((ActionLook::Running, if install { "Installing…" } else { "Updating…" }.into())),
-            Some(Job::Done) => Some((ActionLook::Done, if install { "Installed" } else { "Updated" }.into())),
-            Some(Job::Launched) => Some((ActionLook::Launched, "Opened in terminal".into())),
-            Some(Job::Failed { .. }) => button_view(row, true).map(|(k, t)| (ActionLook::Button(k), t)),
-            None => button_view(row, false).map(|(k, t)| (ActionLook::Button(k), t)),
-        }
-    }
+    // ── A row's button ────────────────────────────────────────────────────────
 
-    /// Width of a row's action column: room for what it shows now and for its button,
-    /// so the column doesn't jump as a job moves through its states.
-    fn slot_width(&self, row: &Row, steady: bool) -> f32 {
-        // About 7.5 px a character at 14 px, plus the icon and padding.
-        let width = |t: &str| t.chars().count() as f32 * 7.4 + 46.0;
-        let now = match self.action_view(row) {
-            Some((_, t)) => width(&t),
-            None => return 0.0,
-        };
-        let idle = if steady { button_view(row, false).map_or(0.0, |(_, t)| width(&t)) } else { 0.0 };
-        now.max(idle).min(200.0)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn row(&self, row: &Row, compact: bool, show_note: bool, slot: f32, narrow: bool, solo: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme().clone();
-        let quiet = quiet_color(cx);
-        let job = self.jobs.get(&row.name).cloned();
-        let note = row_note(row).filter(|_| show_note);
-        let done = job == Some(Job::Done);
-        let icon_size = if compact { 28. } else { 36. };
-        let max = if narrow { 12 } else { 18 };
-        let (versions, full) = versions(row, max, done, narrow);
-        let name_line = |d: Div| {
-            // A narrow row has little room: let a long name take a second line before cutting it.
-            let name = div().font_medium().map(|n| if narrow && !compact { n.line_height(px(18.)).line_clamp(2) } else { n.truncate() }).child(row.name.clone());
-            let kind = div().text_xs().text_color(quiet).truncate().child(kind_label(&row.kind));
-            if compact {
-                d.child(h_flex().gap_2().min_w_0().child(name.flex_shrink(1.)).child(kind.flex_shrink_0().max_w(px(220.))))
-            } else {
-                d.child(v_flex().min_w_0().child(name).child(kind))
-            }
-        };
-        let action = self.action(row, solo, cx);
-        let main = h_flex()
-            .gap_3()
-            .child(app_icon(&row.name, &row.kind, row.icon.clone(), icon_size, false, cx))
-            .child(name_line(div().flex_1().min_w_0()))
-            .child(version_view(&row.name, versions, full, cx))
-            .when(slot > 0.0, |d| d.child(h_flex().flex_shrink_0().justify_end().w(px(slot)).children(action)));
-        let indent = px(icon_size + 12.);
-        let failed = match &job {
-            Some(Job::Failed { reason, log_at }) => {
-                let what = if row.status == Status::NotInstalled { "Install failed" } else { "Update failed" };
-                let at = *log_at;
-                let bad = bad_color(cx);
-                let name = row.name.clone();
-                Some(
-                    h_flex()
-                        .pl(indent)
-                        .gap_2()
-                        .min_w_0()
-                        .child(Icon::new(IconName::CircleX).size(px(14.)).flex_shrink_0().text_color(bad))
-                        .child(div().min_w_0().truncate().text_xs().text_color(bad).child(format!("{what}: {reason}")))
-                        .child(
-                            Button::new(SharedString::from(format!("log-{}", row.name)))
-                                .link()
-                                .xsmall()
-                                .label("Show log")
-                                .accessibility_label(format!("Show the log for {}", row.name))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.show_row_log(&name, at);
-                                    // Page Up and Down scroll the log straight away.
-                                    window.focus(&this.activity_focus, cx);
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            }
-            _ => None,
-        };
-        let launched = matches!(job, Some(Job::Launched)).then(|| {
-            let hint = if self.busy() {
-                "Finish in the terminal. The list refreshes when the other updates finish."
-            } else {
-                "Finish in the terminal, then press Check again."
-            };
-            div().pl(indent).text_xs().text_color(quiet).child(hint)
-        });
-        // Each row records where it is drawn, and notices focus inside it (not a stop of its own),
-        // so "Show log" and Tab can scroll it into view.
-        let key = format!("row:{}", row.name);
-        let (track, focus) = (track_bounds(&self.row_bounds, key.clone()), self.row_handle(&key, cx));
-        v_flex()
-            .id(SharedString::from(format!("row-{}", row.name)))
-            .relative()
-            .track_focus(&focus)
-            .tab_stop(false)
-            .child(track)
-            .px_4()
-            .py(px(if compact { 8. } else { 12. }))
-            .gap_1()
-            .hover(|s| s.bg(theme.secondary.opacity(0.35)))
-            .child(main)
-            .when_some(note, |d, n| d.child(div().pl(indent).text_xs().text_color(quiet).child(n)))
-            .children(failed)
-            .children(launched)
-    }
-
-    /// The button (or job state) at the right end of a row.
-    fn action(&self, row: &Row, solo: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let theme = cx.theme().clone();
-        let (look, label) = self.action_view(row)?;
+    /// The button (or state) at the end of a row. `quiet` is for the table, where only updates
+    /// get an outline; `id` keeps the details panel's copy apart from the row's.
+    pub(super) fn row_button(&self, row: &Row, stage: Stage, quiet: bool, id: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
         let name = row.name.clone();
-        let state = |icon: AnyElement, color: Hsla, text: String| {
-            h_flex().gap_1p5().text_color(color).font_medium().child(icon).child(text).into_any_element()
+        let b = |label: &str| Button::new(SharedString::from(format!("{id}-{name}"))).when(id != "detail", |b| b.small()).label(label.to_string());
+        let soft = |b: Button| if quiet { b.ghost() } else { b.outline() };
+        match stage {
+            Stage::Ready | Stage::Missing => {}
+            Stage::Running if self.jobs.get(&row.name) == Some(&Job::Queued) => {
+                let n = name.clone();
+                return Some(b("Cancel").outline().accessibility_label(format!("Cancel {name}")).on_click(cx.listener(move |this, _, _, cx| this.cancel_job(&n, cx))).into_any_element());
+            }
+            Stage::Restart => {
+                return Some(
+                    soft(b("Restart"))
+                        .disabled(self.busy())
+                        .tooltip(if self.busy() { "Available when the updates finish." } else { "Asks first" })
+                        .accessibility_label(format!("Restart to finish {name}"))
+                        .on_click(cx.listener(|this, _, window, cx| this.ask_restart(window, cx)))
+                        .into_any_element(),
+                );
+            }
+            Stage::Manual | Stage::Broken | Stage::Waiting | Stage::Choice => {
+                if let Some(url) = link_in(row).filter(|_| stage == Stage::Manual) {
+                    return Some(
+                        soft(b("Open website"))
+                            .tooltip(url.clone())
+                            .accessibility_label(format!("Open the website for {name}"))
+                            .on_click(cx.listener(move |this, _, _, _| this.open_link(&url)))
+                            .into_any_element(),
+                    );
+                }
+                let n = name.clone();
+                return Some(
+                    soft(b(if stage == Stage::Choice { "Review" } else { "Details" }))
+                        .accessibility_label(format!("Details of {name}"))
+                        .on_click(cx.listener(move |this, _, _, cx| this.select(&n, cx)))
+                        .into_any_element(),
+                );
+            }
+            _ => return None,
+        }
+        // A broken config makes these rows stale and every `upcheck get` fail.
+        if self.error.is_some() || self.jobs.get(&row.name) == Some(&Job::Launched) {
+            return None;
+        }
+        let act = row.action();
+        let failed = matches!(self.jobs.get(&row.name), Some(Job::Failed { .. }));
+        let (kind, long) = button_for(row, &act, failed)?;
+        // The tooltip and the screen-reader name say the rest.
+        let label = match kind {
+            ButtonKind::Terminal => "In terminal",
+            ButtonKind::Open => "Get it",
+            _ => long.as_str(),
         };
-        let small = |i: IconName| Icon::new(i).size(px(15.)).into_any_element();
-        let kind = match look {
-            ActionLook::Waiting => return Some(state(lucide(Lucide::Clock).size(px(15.)).into_any_element(), quiet_color(cx), label)),
-            ActionLook::Running => return Some(state(Spinner::new().small().color(theme.primary).into_any_element(), theme.foreground, label)),
-            ActionLook::Done => return Some(state(small(IconName::CircleCheck), ok_color(cx), label)),
-            ActionLook::Launched => return Some(state(small(IconName::SquareTerminal), quiet_color(cx), label)),
-            ActionLook::Button(k) => k,
-        };
-        let busy = self.busy();
-        let verb = if row.status == Status::NotInstalled { "Install" } else { "Update" };
-        let hover = row.fix.clone().unwrap_or_default();
-        // Screen readers get the full versions, which the pill may shorten.
         let versions = match (row.installed.as_deref(), row.latest.as_deref()) {
             (Some(a), Some(b)) => format!(" from {a} to {b}"),
             // A count ("3 updates") isn't a version.
             (None, Some(b)) if !is_count(row) => format!(", version {b}"),
             _ => String::new(),
         };
-        let icon: Icon = match kind {
-            ButtonKind::Update => lucide(Lucide::Download),
-            ButtonKind::Install => Icon::new(IconName::Plus),
-            ButtonKind::Retry => Icon::new(IconName::RotateCw),
-            ButtonKind::Terminal => Icon::new(IconName::SquareTerminal),
-            ButtonKind::Open => Icon::new(IconName::ExternalLink),
-        };
-        let mut b = Button::new(SharedString::from(format!("act-{name}"))).small().icon(icon).label(label.clone());
-        // The one thing left to do gets the filled primary button, since the header shows none.
-        b = if solo { b.primary() } else { b.outline() };
-        let row_c = row.clone();
-        let b = match row.action() {
+        let fix = row.fix.clone().unwrap_or_default();
+        let b = b(label).outline();
+        let b = match act {
             Action::Run(_) | Action::Admin(_) => {
-                let admin = matches!(row.action(), Action::Admin(_));
-                // A check under way may change this row, so wait for it.
-                let tip = if busy {
-                    "Wait for the current update to finish.".to_string()
-                } else if self.checking {
-                    "Available when the check finishes.".to_string()
+                let how = if matches!(act, Action::Admin(_)) {
+                    "Asks for your password, then runs here"
+                } else if self.busy() {
+                    "Runs now, or waits its turn if the same package manager is busy"
                 } else {
-                    let how = if admin { "Asks for your password, then runs here" } else { "Runs in the background" };
-                    format!("{how}:\n{hover}")
+                    "Runs in the background"
                 };
-                b.disabled(busy || self.checking).tooltip(tip).accessibility_label(format!("{label} {name}{versions}"))
+                // A check under way may change this row, so wait for it.
+                let tip = if self.checking { "Available when the check finishes.".to_string() } else { format!("{how}:\n{fix}") };
+                b.disabled(self.checking).tooltip(tip).accessibility_label(format!("{long} {name}{versions}"))
             }
-            Action::Terminal(_) => b
-                .tooltip(format!("Opens a terminal, because this needs your password:\n{hover}"))
-                .accessibility_label(format!("{verb} {name}{versions} in a terminal")),
-            Action::Open(_) => b.tooltip(hover).accessibility_label(format!("Open the download page for {name}")),
+            Action::Terminal(_) => b.tooltip(format!("Opens a terminal, because it may ask you something:\n{fix}")).accessibility_label(format!("{long}: {name}{versions}")),
+            Action::Open(_) => b.tooltip(fix).accessibility_label(format!("Open the download page for {name}")),
             Action::None => return None,
         };
-        Some(b.on_click(cx.listener(move |this, _, window, cx| this.act(&row_c, window, cx))).into_any_element())
-    }
-
-    // ── Activity log ──────────────────────────────────────────────────────────
-
-    fn log_panel(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme().clone();
-        let last = self.log.iter().rev().find(|(k, _, _)| *k != LogKind::Output).cloned();
-        let open = self.log_open;
-        let summary = last.as_ref().map(|(_, _, t)| format!(". Latest: {t}")).unwrap_or_default();
-        let head = h_flex()
-            .gap_3()
-            .child(
-                Button::new("activity")
-                    .track_focus(&self.activity_focus)
-                    .ghost()
-                    .small()
-                    .icon(if open { IconName::ChevronDown } else { IconName::ChevronRight })
-                    .label("Activity")
-                    .accessibility_label(format!("{} activity{summary}", if open { "Hide" } else { "Show" }))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        // An ordinary open shows the latest lines, with the keys on the log.
-                        this.log_open = !open;
-                        this.log_focus = None;
-                        if !open {
-                            this.log_scroll.scroll_to_bottom();
-                            window.focus(&this.activity_focus, cx);
-                        }
-                        cx.notify();
-                    })),
-            )
-            .when(!open, |d| {
-                d.when_some(last, |d, (kind, time, text)| {
-                    let c = if kind == LogKind::Failed { bad_color(cx) } else { theme.muted_foreground };
-                    d.child(div().flex_1().min_w_0().truncate().text_xs().text_color(c).child(format!("{time}  {text}")))
-                })
-            });
-        // Never take more than about a third of the window (less in a short one), so the list stays usable.
-        let h = window.viewport_size().height / px(1.);
-        let max_h = (h * if h < 520. { 0.22 } else { 0.3 } - 40.).clamp(74., 220.);
-        // Times and output sit on the panel's tint.
-        let quiet = quiet_color(cx);
-        let mut groups: Vec<Div> = vec![];
-        for (kind, time, line) in &self.log {
-            match kind {
-                LogKind::Done | LogKind::Failed => {
-                    let (icon, c) = if *kind == LogKind::Done { (IconName::CircleCheck, ok_color(cx)) } else { (IconName::CircleX, bad_color(cx)) };
-                    groups.push(
-                        v_flex().pb_2().child(
-                            h_flex()
-                                .gap_2()
-                                .items_start()
-                                .child(div().w(px(40.)).flex_shrink_0().text_xs().text_color(quiet).child(time.clone()))
-                                .child(Icon::new(icon).size(px(14.)).flex_shrink_0().mt_0p5().text_color(c))
-                                .child(div().flex_1().min_w_0().font_medium().text_color(c).child(line.clone())),
-                        ),
-                    );
+        // The row is looked up on click, not copied into every button each frame.
+        Some(
+            b.on_click(cx.listener(move |this, _, window, cx| {
+                if let Some(row) = this.rows.iter().find(|r| r.name == name).cloned() {
+                    this.act(&row, window, cx);
                 }
-                LogKind::Output => {
-                    // Lined up under the heading text: time (40) + gap (8) + icon (14) + gap (8).
-                    let out = div().pl(px(70.)).font_family(theme.mono_font_family.clone()).text_xs().text_color(quiet).child(line.clone());
-                    match groups.last_mut() {
-                        Some(g) => *g = std::mem::replace(g, v_flex()).child(out),
-                        None => groups.push(v_flex().child(out)),
-                    }
-                }
-            }
-        }
-        v_flex().gap_1().child(head).when(open, |d| {
-            d.child(
-                div()
-                    .relative()
-                    .mb_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.secondary.opacity(0.4))
-                    .child(div().id("log").max_h(px(max_h)).overflow_y_scroll().track_scroll(&self.log_scroll).px_3().py_2().children(groups))
-                    .vertical_scrollbar(&self.log_scroll),
-            )
-        })
-    }
-
-    // ── Manage apps ───────────────────────────────────────────────────────────
-
-    fn manage_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme().clone();
-        let path = config::config_path();
-        let sub = if self.checking { "Checking again…" } else { "Untick an app to stop checking it. Changes are saved to sources.toml." };
-        h_flex()
-            .gap_4()
-            .child(
-                Button::new("back")
-                    .ghost()
-                    .icon(IconName::ChevronLeft)
-                    .tooltip("Back to updates (Esc)")
-                    .accessibility_label("Back to updates")
-                    .on_click(cx.listener(|this, _, window, cx| this.set_page(Page::Updates, window, cx))),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
-                    .child(div().text_lg().font_semibold().truncate().child("Manage apps"))
-                    .child(LiveRegion::new("manage-sub", sub).text_color(theme.muted_foreground)),
-            )
-            .child(
-                Button::new("edit-raw")
-                    .outline()
-                    .icon(IconName::ExternalLink)
-                    .label("Edit raw…")
-                    .tooltip(format!("Opens {} in your text editor", path.display()))
-                    .accessibility_label("Edit sources.toml in a text editor")
-                    .on_click(cx.listener(|this, _, _, cx| this.edit_raw(cx))),
-            )
-    }
-
-    fn manage_body(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme().clone();
-        let mut out = v_flex().gap_5();
-        if let Some((failed, note)) = self.manage_note.clone() {
-            out = out.child(note_line(failed, note, cx));
-        }
-        out = out.child(match &self.form {
-            Some(f) => self.form_view(f, cx).into_any_element(),
-            None => h_flex()
-                .child(
-                    Button::new("add-app")
-                        .outline()
-                        .icon(IconName::Plus)
-                        .label("Add app")
-                        .tooltip("Track an app upcheck can't find by itself: an AppImage, Flatpak or RPM with a GitHub or JSON update source")
-                        .on_click(cx.listener(|this, _, window, cx| this.open_form(window, cx))),
-                )
-                .into_any_element(),
-        });
-
-        let entries = self.entries();
-        let on = entries.iter().filter(|e| e.checked).count();
-        let heading = h_flex()
-            .gap_3()
-            .child(h_flex().gap_2().flex_1().child(div().font_medium().text_color(theme.muted_foreground).child("Apps")).when(!entries.is_empty(), |d| {
-                d.child(Tag::secondary().rounded_full().child(entries.len().to_string()))
             }))
-            .child(
-                div().w(px(220.)).child(
-                    Input::new(&self.filter).small().cleanable(true).prefix(Icon::new(IconName::Search).size(px(14.)).text_color(theme.muted_foreground)).aria_label("Filter apps"),
-                ),
-            );
-        let mut list = v_flex().gap_2().child(heading);
-        if !entries.is_empty() {
-            list = list.child(muted(format!("{on} of {} checked. Ticked apps are checked; unticking one adds it to the ignore list.", entries.len()), cx));
-        }
-        if entries.is_empty() {
-            if self.checking {
-                list = list.child(skeleton(cx));
-            }
-            return out.child(list);
-        }
-        let filter = self.filter.read(cx).value().to_string();
-        let want = filter.trim().to_lowercase();
-        let shown: Vec<&Entry> = entries.iter().filter(|e| want.is_empty() || e.name.to_lowercase().contains(&want) || e.kind.to_lowercase().contains(&want)).collect();
-        if shown.is_empty() {
-            list = list.child(div().py_4().text_color(theme.muted_foreground).child(format!("No apps match “{}”.", filter.trim())));
-        } else {
-            let items: Vec<AnyElement> = shown.iter().map(|e| self.entry(e, window, cx).into_any_element()).collect();
-            list = list.child(card(items, cx));
-        }
-        out.child(list)
+            .into_any_element(),
+        )
     }
 
-    /// One app in "Manage apps": checkbox, icon, name and where it comes from.
-    fn entry(&self, e: &Entry, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme().clone();
-        let quiet = quiet_color(cx);
-        let (name, alt, checked) = (e.name.clone(), e.alt.clone(), e.checked);
-        let state = if checked { "checked for updates" } else { "not checked" };
-        let toggle = {
-            let (name, alt) = (name.clone(), alt.clone());
-            cx.listener(move |this, _: &ClickEvent, _, cx| this.set_checked(&name, alt.clone(), !checked, cx))
+    /// A row's stage in words, with a job's own state where there is one: icon, text, colour.
+    pub(super) fn state_of(&self, row: &Row, stage: Stage, cx: &App) -> (Option<AnyElement>, String, Hsla) {
+        let c = Colors::of(cx);
+        let icon = |i: Icon, color: Hsla| Some(i.size(px(15.)).flex_shrink_0().text_color(color).into_any_element());
+        match (self.jobs.get(&row.name), stage) {
+            (Some(Job::Queued), _) => (icon(lucide(Lucide::Clock), c.quiet), "Queued".into(), c.quiet),
+            (Some(Job::Running), _) => {
+                let word = if row.status == Status::NotInstalled { "Installing…" } else { "Updating…" };
+                (Some(Spinner::new().small().color(c.blue).into_any_element()), word.into(), c.blue)
+            }
+            (Some(Job::Failed { reason, .. }), Stage::Ready | Stage::Missing) => {
+                let what = if row.status == Status::NotInstalled { "Install failed" } else { "Update failed" };
+                (icon(Icon::new(IconName::CircleX), c.bad), format!("{what}: {reason}"), c.bad)
+            }
+            (Some(Job::Launched), Stage::Ready | Stage::Missing) => (icon(Icon::new(IconName::SquareTerminal), c.quiet), "Finish in the terminal, then check again".into(), c.quiet),
+            _ => {
+                let word = next_step(stage).to_string();
+                match stage {
+                    Stage::Ready => (icon(lucide(Lucide::Download), c.blue), word, c.text),
+                    Stage::Restart => (icon(lucide(Lucide::Power), c.text), word, c.text),
+                    Stage::Choice => (icon(Icon::new(IconName::TriangleAlert), c.amber), word, c.amber),
+                    Stage::Waiting => (icon(lucide(Lucide::Clock), c.quiet), word, c.quiet),
+                    Stage::Manual => (icon(lucide(Lucide::Eye), c.quiet), word, c.quiet),
+                    Stage::Broken => (icon(Icon::new(IconName::CircleAlert), c.bad), word, c.bad),
+                    Stage::Done => (icon(Icon::new(IconName::Check), c.ok), word, c.ok),
+                    _ => (None, word, c.quiet),
+                }
+            }
+        }
+    }
+
+    pub(super) fn open_link(&self, url: &str) {
+        if self.demo.is_none() {
+            let _ = Command::new("xdg-open").arg(url).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        }
+    }
+
+    /// "Show log" for an app whose update failed.
+    pub(super) fn log_link(&self, name: &str, id: &str, cx: &mut Context<Self>) -> Option<Button> {
+        let Some(Job::Failed { log_at, .. }) = self.jobs.get(name) else { return None };
+        let at = *log_at;
+        Some(
+            Button::new(SharedString::from(format!("{id}-{name}")))
+                .link()
+                .xsmall()
+                .label("Show log")
+                .accessibility_label(format!("Show the log for {name}"))
+                .on_click(cx.listener(move |this, _, window, cx| this.show_row_log(at, window, cx))),
+        )
+    }
+
+    // ── Details ───────────────────────────────────────────────────────────────
+
+    fn details(&self, lay: Layout, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let c = Colors::of(cx);
+        let row = self.rows.iter().find(|r| Some(&r.name) == self.sel.as_ref())?;
+        let (stage, name) = (self.stage(row), row.name.clone());
+        let (_, state, color) = self.state_of(row, stage, cx);
+        let update = row.status == Status::Update && stage != Stage::Done;
+        let line = |label: &'static str, value: AnyElement| {
+            h_flex().justify_between().gap_3().px_3().py_2().min_h(px(38.)).text_size(px(13.)).child(div().flex_none().text_color(c.quiet).child(label)).child(value)
         };
-        let tag = match (e.tracked, e.checked) {
-            (_, false) => Some("Ignored"),
-            (true, true) => Some("In sources.toml"),
+        let text = |s: String| div().min_w_0().text_right().child(s).into_any_element();
+        let mut facts: Vec<AnyElement> = vec![];
+        if !update && let Some(v) = &row.installed {
+            facts.push(line("Installed", text(v.clone())).into_any_element());
+        }
+        if !update && let Some(v) = row.latest.as_ref().filter(|l| Some(*l) != row.installed.as_ref()) {
+            facts.push(line("Latest", text(v.clone())).into_any_element());
+        }
+        facts.push(line("Source", text(kind_label(&row.kind))).into_any_element());
+        let (current, gui, app) = (self.category(row), cx.entity(), name.clone());
+        let category = Button::new("category").outline().small().label(crate::category::ALL[current]).dropdown_caret(true).accessibility_label("Category").dropdown_menu(move |mut menu, _, _| {
+            for (i, label) in crate::category::ALL.into_iter().enumerate() {
+                let (gui, app) = (gui.clone(), app.clone());
+                menu = menu.item(PopupMenuItem::new(label).checked(i == current).on_click(move |_, _, cx| gui.update(cx, |g, cx| g.set_category(&app, i, cx))));
+            }
+            menu
+        });
+        facts.push(line("Category", category.into_any_element()).into_any_element());
+
+        let moved = update.then(|| {
+            let (from, to) = (row.installed.clone().unwrap_or_default(), row.latest.clone().unwrap_or_default());
+            let (_, same, new) = version_parts(&from, &to, usize::MAX);
+            let side = |label: &'static str, v: AnyElement| v_flex().flex_1().min_w_0().child(div().text_xs().text_color(c.quiet).child(label)).child(v);
+            let to = div().w_full().font_medium().child(StyledText::new(format!("{same}{new}")).with_highlights([(
+                same.len()..same.len() + new.len(),
+                HighlightStyle { color: Some(c.blue), font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() },
+            )]));
+            h_flex()
+                .gap_3()
+                .p_3()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(c.line)
+                .when(!from.is_empty(), |d| d.child(side("Installed", div().w_full().font_medium().child(from).into_any_element())).child(Icon::new(IconName::ArrowRight).size(px(15.)).text_color(c.quiet)))
+                .child(side("New", to.into_any_element()))
+        });
+        // Fix text with no button is an instruction.
+        let words: Vec<String> = [row.note.clone(), row.fix.clone().filter(|_| update && row.action() == Action::None)].into_iter().flatten().collect();
+        let skip = match stage {
+            Stage::Skipped => Some(("Stop skipping this version", false)),
+            Stage::Ready | Stage::Waiting | Stage::Choice if row.latest.is_some() => Some(("Skip this version", true)),
             _ => None,
         };
-        // An ignored name upcheck hasn't seen this session has no kind to show.
-        let kind = if e.kind.is_empty() { String::new() } else { kind_label(&e.kind) };
-        let key = format!("entry:{name}");
-        let focus = self.row_handle(&key, cx);
-        h_flex()
-            .id(SharedString::from(format!("entry-{name}")))
-            .relative()
-            .track_focus(&focus)
-            .tab_stop(false)
-            .child(track_bounds(&self.row_bounds, key))
-            .gap_3()
-            .px_4()
-            .py_2()
-            .hover(|s| s.bg(theme.secondary.opacity(0.35)))
-            .child(
-                Checkbox::new(SharedString::from(format!("check-{name}")))
-                    .checked(checked)
-                    .accessibility_label(format!("{name}, {state}"))
-                    .on_change(cx.listener(move |this, on: &bool, _, cx| this.set_checked(&name, alt.clone(), *on, cx))),
-            )
-            .child(app_icon(&e.name, &e.kind, e.icon.clone(), 28., !e.checked, cx))
-            .child(
-                // The name toggles too: a bigger target than the box.
-                h_flex()
-                    .id(SharedString::from(format!("entry-name-{}", e.name)))
-                    .flex_1()
-                    .min_w_0()
-                    .gap_2()
-                    .cursor_pointer()
-                    .on_click(toggle)
-                    .child(div().font_medium().truncate().text_color(if e.checked { theme.foreground } else { quiet }).child(e.name.clone()))
-                    .child(div().flex_shrink_0().text_xs().text_color(quiet).child(kind)),
-            )
-            .when_some(tag, |d, t| d.child(Tag::secondary().small().rounded_full().child(t)))
-    }
-
-    fn form_view(&self, f: &Form, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme().clone();
-        let picker = self.picker;
-        let place = match f.place {
-            Place::AppImage => 0,
-            Place::Flatpak => 1,
-            Place::Rpm => 2,
+        let main = if matches!(stage, Stage::Waiting | Stage::Choice | Stage::Broken) || (stage == Stage::Manual && link_in(row).is_none()) {
+            None
+        } else {
+            self.row_button(row, stage, false, "detail", cx)
         };
-        let source = if f.source == Source::Github { 0 } else { 1 };
-        let where_field = match f.place {
-            Place::AppImage => Field::new().label("File").child(self.form_part(
-                "file",
-                h_flex()
-                    .gap_2()
-                    .child(div().flex_1().child(Input::new(&f.path).aria_label("File")))
-                    .when(picker, |d| {
-                        d.child(
-                            Button::new("browse")
-                                .outline()
-                                .icon(IconName::FolderOpen)
-                                .label("Browse…")
-                                .accessibility_label("Choose the AppImage file")
-                                .on_click(cx.listener(|this, _, _, _| this.pick_appimage())),
-                        )
-                    }),
-                cx,
-            )),
-            Place::Flatpak => Field::new().label("Flatpak ID").child(self.form_part("flatpak", Input::new(&f.flatpak).aria_label("Flatpak ID"), cx)),
-            Place::Rpm => Field::new().label("Package").child(self.form_part("rpm", Input::new(&f.rpm).aria_label("Package"), cx)),
-        };
-        let mut layout = FormLayout::new()
-            .label_layout(Axis::Horizontal)
-            .child(Field::new().label("Name").child(self.form_part("name", Input::new(&f.name).aria_label("Name"), cx)))
-            .child(
-                Field::new().label("Installed as").child(self.form_part(
-                    "place",
-                    RadioGroup::horizontal("place")
-                        .children(["AppImage file", "Flatpak", "RPM package"])
-                        .selected_index(Some(place))
-                        .on_change(cx.listener(|this, i: &usize, _, cx| {
-                            if let Some(f) = this.form.as_mut() {
-                                f.place = [Place::AppImage, Place::Flatpak, Place::Rpm][*i];
-                            }
-                            cx.notify();
-                        })),
-                    cx,
-                )),
-            )
-            .child(where_field)
-            .child(
-                Field::new().label("Updates from").child(self.form_part(
-                    "source",
-                    RadioGroup::horizontal("source")
-                        .children(["GitHub releases", "A JSON file"])
-                        .selected_index(Some(source))
-                        .on_change(cx.listener(|this, i: &usize, _, cx| {
-                            if let Some(f) = this.form.as_mut() {
-                                f.source = if *i == 0 { Source::Github } else { Source::Json };
-                            }
-                            cx.notify();
-                        })),
-                    cx,
-                )),
-            );
-        layout = match f.source {
-            Source::Github => layout
-                .child(Field::new().label("Repository").child(self.form_part("repo", Input::new(&f.repo).aria_label("Repository"), cx)))
-                .child(Field::new().label("File ending").child(self.form_part("asset", Input::new(&f.asset).aria_label("File ending"), cx))),
-            Source::Json => layout
-                .child(Field::new().label("Address").child(self.form_part("url", Input::new(&f.url).aria_label("Address"), cx)))
-                .child(Field::new().label("Version at").child(self.form_part("pointer", Input::new(&f.pointer).aria_label("Version at"), cx))),
-        };
-        v_flex()
-            .gap_4()
+        let panel = v_flex()
+            .id("details")
+            .occlude()
+            .flex_none()
+            .h_full()
+            .w(px(DETAILS))
             .p_5()
-            .rounded_lg()
-            .border_1()
-            .border_color(theme.border)
+            .gap(px(14.))
+            .overflow_y_scroll()
+            .border_l_1()
+            .border_color(c.line)
+            .bg(c.side)
             .child(
-                v_flex()
-                    .gap_1()
-                    .child(div().text_base().font_semibold().child("Add an app"))
-                    .child(muted("Saved as a new [[app]] entry at the end of sources.toml.", cx)),
-            )
-            .child(layout)
-            .when_some(f.error.clone(), |d, e| {
-                let bad = bad_color(cx);
-                d.child(
-                    h_flex()
-                        .gap_2()
-                        .items_start()
-                        .child(Icon::new(IconName::CircleAlert).size(px(16.)).flex_shrink_0().mt_0p5().text_color(bad))
-                        .child(LiveRegion::new("form-error", e).assertive().flex_1().min_w_0().text_color(bad)),
-                )
-            })
-            .child(self.form_part(
-                "actions",
                 h_flex()
-                    .gap_2()
-                    .justify_end()
+                    .gap_3()
+                    .child(app_icon(&row.name, row.icon.clone(), 48., false, cx))
+                    .child(v_flex().flex_1().min_w_0().child(div().text_size(px(17.)).font_semibold().line_clamp(2).child(name.clone())).child(div().text_xs().text_color(color).child(state)))
                     .child(
-                        Button::new("cancel-add").outline().label("Cancel").on_click(cx.listener(|this, _, window, cx| this.close_form(window, cx))),
-                    )
-                    .child(
-                        Button::new("submit-add")
-                            .primary()
-                            .icon(IconName::Plus)
-                            .label("Add app")
-                            .on_click(cx.listener(|this, _, window, cx| this.submit_form(window, cx))),
+                        Button::new("close-details").ghost().icon(IconName::Close).tooltip("Close (Esc)").accessibility_label("Close details").on_click(cx.listener(|this, _, window, cx| {
+                            this.sel = None;
+                            window.focus(&this.focus, cx);
+                            cx.notify();
+                        })),
                     ),
-                cx,
-            ))
+            )
+            .children(moved)
+            .child(panel(facts, cx))
+            .children(words.into_iter().map(|w| div().w_full().text_size(px(13.)).text_color(c.quiet).child(w)))
+            .children(self.log_link(&name, "detail-log", cx).map(|b| h_flex().child(b)))
+            .children(main.map(|b| v_flex().child(b)))
+            .when_some(skip, |d, (label, on)| {
+                d.child(v_flex().child(Button::new("skip-version").small().ghost().label(label).on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_skipped(&name, on, cx);
+                    window.focus(&this.focus, cx);
+                }))))
+            });
+        Some(if lay.beside { panel.into_any_element() } else { div().absolute().top_0().bottom_0().right_0().shadow_lg().child(panel).into_any_element() })
     }
 
-    /// A part of the Add app form that Tab can scroll into view, like a row of the list.
-    fn form_part(&self, key: &str, child: impl IntoElement, cx: &mut App) -> Div {
-        let key = format!("form:{key}");
-        let focus = self.row_handle(&key, cx);
-        div().w_full().relative().track_focus(&focus).tab_stop(false).child(track_bounds(&self.row_bounds, key)).child(child)
+    // ── Messages ──────────────────────────────────────────────────────────────
+
+    fn toast_view(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        let c = Colors::of(cx);
+        let (text, _) = self.toast.as_ref()?;
+        Some(
+            h_flex().absolute().left_0().right_0().bottom(px(52.)).justify_center().child(
+                div().px_4().py_2().rounded_lg().bg(c.text).text_color(c.bg).text_size(px(13.)).child(LiveRegion::new("toast", text.clone())),
+            ),
+        )
+    }
+
+    fn restart_question(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let c = Colors::of(cx);
+        let names: Vec<&str> = self.rows.iter().filter(|r| self.stage(r) == Stage::Restart).map(|r| r.name.as_str()).collect();
+        div().absolute().inset_0().occlude().bg(gpui_kit::black().opacity(0.6)).flex().items_center().justify_center().child(
+            v_flex()
+                .w(px(380.))
+                .p_5()
+                .gap_3()
+                .rounded_xl()
+                .border_1()
+                .border_color(c.line2)
+                .bg(c.card)
+                .child(LiveRegion::new("restart-title", "Restart now?").text_base().font_semibold())
+                .child(div().text_color(c.quiet).child(format!("Save your work first. This finishes installing {}.", names.join(" and "))))
+                .child(
+                    h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(Button::new("restart-later").track_focus(&self.later_focus).outline().label("Later").on_click(cx.listener(|this, _, window, cx| this.close_restart(window, cx))))
+                        .child(Button::new("restart-now").primary().label("Restart now").on_click(cx.listener(|this, _, window, cx| this.restart_now(window, cx)))),
+                ),
+        )
     }
 }
 
-/// What a row's action column looks like.
-#[derive(Clone, Copy)]
-enum ActionLook {
-    Waiting,
-    Running,
-    Done,
-    Launched,
-    Button(ButtonKind),
+/// The shortcuts of the table, always in view under it.
+fn key_bar(lay: Layout, cx: &App) -> impl IntoElement {
+    let c = Colors::of(cx);
+    let key = |k: &'static str| div().px_1p5().min_w(px(20.)).text_center().rounded_sm().border_1().border_color(c.line2).bg(c.hi).text_color(c.text).text_size(px(11.)).child(k);
+    let mut keys = vec![(vec!["↑", "↓"], "Move"), (vec!["Space"], "Select"), (vec!["U"], "Update"), (vec!["Enter"], "Details"), (vec!["Esc"], "Close"), (vec!["/"], "Search")];
+    if lay.main < 600. {
+        keys.retain(|(_, w)| !matches!(*w, "Details" | "Close"));
+    }
+    h_flex()
+        .flex_none()
+        .h(px(38.))
+        .px(px(lay.pad))
+        .gap(px(if lay.narrow { 14. } else { 20. }))
+        .border_t_1()
+        .border_color(c.line)
+        .bg(c.side)
+        .text_xs()
+        .text_color(c.quiet)
+        .children(keys.into_iter().map(|(k, word)| h_flex().gap_1().children(k.into_iter().map(key)).child(div().pl_0p5().child(word))))
+}
+
+/// "installed → new" in about `room` characters, with only what changed in blue. The new version
+/// is shortened last. Full versions in the tooltip.
+pub(super) fn version_line(row: &Row, room: usize, cx: &App) -> AnyElement {
+    let c = Colors::of(cx);
+    let line = h_flex().gap(px(5.)).min_w_0().text_size(px(12.5)).text_color(c.quiet);
+    let (from, to) = (row.installed.as_deref().unwrap_or(""), row.latest.as_deref().unwrap_or(""));
+    if row.status != Status::Update {
+        return line.child(div().truncate().child(elide(if from.is_empty() { to } else { from }, room))).into_any_element();
+    }
+    if is_count(row) || from.is_empty() {
+        return line.child(div().truncate().text_color(c.blue).child(elide(to, room))).into_any_element();
+    }
+    let (old, all) = (from.chars().count(), to.chars().count());
+    let max = if old + all <= room { old.max(all) } else { all.min(room.saturating_sub(6).max(8)) };
+    let (a, same, new) = version_parts(from, to, max);
+    let a = elide(&a, room.saturating_sub(all.min(max)).max(6));
+    line.id(SharedString::from(format!("ver-{}", row.name)))
+        .tooltip(tip(format!("Installed: {from}\nNew: {to}")))
+        .child(div().min_w_0().truncate().child(a))
+        .child(h_flex().flex_none().child(div().pr(px(5.)).child("→")).child(same).child(div().font_semibold().text_color(c.blue).child(new)))
+        .into_any_element()
+}
+
+/// A tooltip with plain text.
+pub(super) fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |window, cx| gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
+}
+
+fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+/// The "Edit raw…" tooltip: where sources.toml is, worked out once.
+fn config_tip() -> &'static str {
+    static TIP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TIP.get_or_init(|| format!("Opens {} in your text editor", config::config_path().display()))
+}
+
+/// A one-line result of the last change (an app ticked, an editor opened), read out when it changes.
+pub(super) fn note_line(failed: bool, note: String, cx: &App) -> Div {
+    let c = Colors::of(cx);
+    let (icon, color) = if failed { (IconName::CircleAlert, c.bad) } else { (IconName::CircleCheck, c.ok) };
+    h_flex()
+        .gap_2()
+        .items_start()
+        .child(Icon::new(icon).size(px(16.)).flex_shrink_0().mt_0p5().text_color(color))
+        .child(LiveRegion::new("manage-note", note).flex_1().min_w_0().text_color(if failed { color } else { c.quiet }))
+}
+
+/// Small grey text.
+pub(super) fn muted(text: impl Into<SharedString>, cx: &App) -> Div {
+    div().text_xs().text_color(Colors::of(cx).quiet).child(text.into())
 }
 
 /// An invisible layer that records where its row is drawn, under `key`.
-fn track_bounds(bounds: &std::rc::Rc<std::cell::RefCell<HashMap<String, Bounds<Pixels>>>>, key: String) -> impl IntoElement {
+pub(super) fn track_bounds(bounds: &std::rc::Rc<std::cell::RefCell<HashMap<String, Bounds<Pixels>>>>, key: String) -> impl IntoElement {
     let bounds = bounds.clone();
     canvas(move |b, _, _| bounds.borrow_mut().insert(key, b), |_, _, _, _| {}).absolute().size_full()
 }
 
 /// A bordered group of rows with hairlines between them.
-fn card(items: Vec<AnyElement>, cx: &App) -> Div {
-    let border = cx.theme().border;
-    v_flex().rounded_lg().border_1().border_color(border).overflow_hidden().children(
-        items.into_iter().enumerate().map(|(i, item)| div().when(i > 0, |d| d.border_t_1().border_color(border)).child(item)),
-    )
-}
-
-/// A section title, with a count when there is more than one row, and a hint under it.
-fn section_header(title: &str, n: usize, hint: &str, cx: &App) -> Div {
-    let theme = cx.theme();
+pub(super) fn panel(items: Vec<AnyElement>, cx: &App) -> Div {
+    let c = Colors::of(cx);
     v_flex()
-        .gap_0p5()
-        .child(
-            h_flex()
-                .gap_2()
-                .child(div().font_medium().text_color(theme.muted_foreground).child(title.to_string()))
-                .when(n > 1, |d| d.child(Tag::secondary().small().rounded_full().child(n.to_string()))),
-        )
-        .when(!hint.is_empty(), |d| d.child(muted(hint.to_string(), cx)))
+        .w_full()
+        .rounded_xl()
+        .border_1()
+        .border_color(c.line)
+        .bg(c.card)
+        .overflow_hidden()
+        .children(items.into_iter().enumerate().map(|(i, item)| div().when(i > 0, |d| d.border_t_1().border_color(c.line)).child(item)))
 }
 
-/// Versions next to the action: a tinted pill for updates, plain text otherwise.
-fn version_view(name: &str, v: Versions, full: String, cx: &App) -> AnyElement {
-    let theme = cx.theme();
-    let mono = theme.mono_font_family.clone();
-    // The one accent colour: the version an update brings.
-    let accent = accent_color(cx);
-    let quiet = quiet_color(cx);
-    let tip = full.clone();
-    let wrap = |el: Div| {
-        div()
-            .id(SharedString::from(format!("ver-{name}")))
-            .flex_shrink_0()
-            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
-            .child(el)
-            .into_any_element()
-    };
-    match v {
-        Versions::None => div().into_any_element(),
-        Versions::Pair(a, b) => wrap(
-            div().child(
-                Tag::custom(theme.secondary, theme.foreground, theme.border).rounded_full().child(
-                    h_flex()
-                        .gap_1p5()
-                        .font_family(mono)
-                        .child(div().text_color(quiet).child(a))
-                        .child(Icon::new(IconName::ArrowRight).size(px(11.)).text_color(quiet))
-                        .child(div().font_semibold().text_color(accent).child(b)),
-                ),
-            ),
-        ),
-        Versions::Single { label, text, accent: strong, pill } => {
-            let inner = h_flex()
-                .gap_1p5()
-                .when_some(label, |d, l| d.child(div().text_color(quiet).child(l)))
-                .child(div().font_family(mono).when(strong, |d| d.font_semibold().text_color(accent)).when(!strong, |d| d.text_color(quiet)).child(text));
-            if pill {
-                wrap(div().child(Tag::custom(theme.secondary, theme.foreground, theme.border).rounded_full().child(inner)))
-            } else {
-                wrap(div().text_xs().child(inner))
-            }
-        }
-    }
+/// A section's title with a quiet line beside it.
+pub(super) fn section(title: impl Into<SharedString>, sub: impl Into<SharedString>, cx: &App) -> Div {
+    h_flex().gap_2p5().items_baseline().child(div().font_semibold().child(title.into())).child(div().text_size(px(13.)).text_color(Colors::of(cx).quiet).child(sub.into()))
 }
 
-/// The app's own icon when it loads; otherwise a coloured square with its first letter,
-/// the colour saying where it came from. `faded` for apps that aren't checked.
-fn app_icon(name: &str, kind: &str, icon: Option<PathBuf>, size: f32, faded: bool, cx: &App) -> AnyElement {
-    let rgb = kind_color(kind);
-    let letter_text = letter(name);
-    let letter_tile = move || {
+/// The app's own icon when it loads; otherwise a plain tile with its first letter.
+/// `faded` for apps that aren't checked.
+pub(super) fn app_icon(name: &str, icon: Option<PathBuf>, size: f32, faded: bool, cx: &App) -> AnyElement {
+    let c = Colors::of(cx);
+    let text = letter(name);
+    let tile = move || {
         div()
             .size(px(size))
-            .rounded(px(size * 0.26))
-            .bg(gpui_kit::rgb(rgb))
+            .rounded(px(size * 0.25))
+            .border_1()
+            .border_color(c.line2)
+            .bg(c.hi)
             .flex()
             .items_center()
             .justify_center()
-            .text_color(gpui_kit::white())
+            .text_color(c.quiet)
             .font_semibold()
-            .text_size(px(size * 0.45))
-            .child(letter_text.clone())
+            .text_size(px(size * 0.42))
+            .child(text.clone())
             .into_any_element()
     };
-    let placeholder = cx.theme().secondary;
     let el = match icon {
         Some(path) => div()
             .size(px(size))
@@ -1092,19 +844,18 @@ fn app_icon(name: &str, kind: &str, icon: Option<PathBuf>, size: f32, faded: boo
                 img(path)
                     .size(px(size))
                     .object_fit(ObjectFit::Contain)
-                    .with_loading(move || div().size(px(size)).rounded(px(size * 0.26)).bg(placeholder).into_any_element())
-                    .with_fallback(letter_tile),
+                    .with_loading(move || div().size(px(size)).rounded(px(size * 0.25)).bg(c.hi).into_any_element())
+                    .with_fallback(tile),
             )
             .into_any_element(),
-        None => div().flex_shrink_0().child(letter_tile()).into_any_element(),
+        None => div().flex_shrink_0().child(tile()).into_any_element(),
     };
     if faded { div().flex_shrink_0().opacity(0.45).child(el).into_any_element() } else { el }
 }
 
 /// Grey placeholder rows while the first check runs, shaped like the real ones.
-fn skeleton(cx: &App) -> Div {
-    // The theme's secondary grey, so the placeholders show on a dark background too.
-    let grey = cx.theme().secondary;
+pub(super) fn skeleton(cx: &App) -> Div {
+    let grey = Colors::of(cx).hi;
     let rows: Vec<AnyElement> = [150., 110., 180., 130.]
         .into_iter()
         .map(|w| {
@@ -1113,36 +864,36 @@ fn skeleton(cx: &App) -> Div {
                 .px_4()
                 .py_3()
                 .child(Skeleton::new().bg(grey).size(px(36.)).rounded_lg())
-                .child(v_flex().flex_1().gap_2().child(Skeleton::new().bg(grey).w(px(w)).h(px(12.))).child(Skeleton::new().bg(grey).w(px(70.)).h(px(9.))))
-                .child(Skeleton::new().bg(grey).w(px(120.)).h(px(24.)).rounded_full())
+                .child(v_flex().flex_1().gap_2().child(Skeleton::new().bg(grey).w(px(w)).h(px(12.))).child(Skeleton::new().bg(grey).w(px(110.)).h(px(9.))))
+                .child(Skeleton::new().bg(grey).w(px(76.)).h(px(28.)).rounded_lg())
                 .into_any_element()
         })
         .collect();
-    v_flex().gap_2().child(Skeleton::new().bg(grey).w(px(90.)).h(px(12.))).child(card(rows, cx))
+    v_flex().gap_3().child(Skeleton::new().bg(grey).w(px(90.)).h(px(12.))).child(panel(rows, cx))
 }
 
 /// The check itself failed (say, a broken sources.toml): what's wrong, and a way to fix it.
-fn error_banner(msg: &str, cx: &mut Context<Gui>) -> impl IntoElement + use<> {
-    let theme = cx.theme().clone();
+pub(super) fn error_banner(msg: &str, cx: &mut Context<Gui>) -> impl IntoElement + use<> {
+    let c = Colors::of(cx);
     v_flex()
         .gap_3()
         .p_4()
         .rounded_lg()
         .border_1()
-        .border_color(theme.danger.opacity(0.45))
-        .bg(theme.danger.opacity(0.06))
+        .border_color(c.bad.opacity(0.45))
+        .bg(c.bad.opacity(0.06))
         .child(
             h_flex()
                 .gap_2()
                 .items_start()
-                .child(Icon::new(IconName::TriangleAlert).size(px(16.)).flex_shrink_0().text_color(bad_color(cx)).mt_0p5())
+                .child(Icon::new(IconName::TriangleAlert).size(px(16.)).flex_shrink_0().text_color(c.bad).mt_0p5())
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w_0()
                         .gap_0p5()
                         .child(div().font_semibold().child(error_title(msg)))
-                        .child(div().text_color(quiet_color(cx)).child("Fix it, then press Check again.")),
+                        .child(div().text_color(c.quiet).child("Fix it, then press Check again.")),
                 ),
         )
         .child(
@@ -1150,8 +901,8 @@ fn error_banner(msg: &str, cx: &mut Context<Gui>) -> impl IntoElement + use<> {
                 .px_3()
                 .py_2()
                 .rounded_md()
-                .bg(theme.secondary)
-                .font_family(theme.mono_font_family.clone())
+                .bg(c.hi)
+                .font_family(cx.theme().mono_font_family.clone())
                 .text_xs()
                 .child(msg.to_string()),
         )

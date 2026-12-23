@@ -1,0 +1,41 @@
+# Apps upcheck knows how to find and update without being told. Same format as sources.toml.
+# Each is only checked when it is installed at the place given here. An [[app]] in the user's
+# sources.toml with the same name or the same install path wins.
+
+[[app]]
+name = "Claude Code"
+installed_link = "~/.local/bin/claude"
+text_url = "https://downloads.claude.ai/claude-code-releases/latest"
+fix = "~/.local/bin/claude update"
+
+[[app]]
+name = "Claude Desktop"
+installed_link = "~/.local/bin/claude-desktop"
+apt_repo = "https://downloads.claude.ai/claude-desktop/apt/stable/dists/stable/main/binary-amd64/Packages"
+apt_name = "claude-desktop"
+
+[[app]]
+name = "Codex"
+installed_link = "~/.local/bin/codex"
+github = "openai/codex"
+fix = "~/.local/bin/codex update"
+
+[[app]]
+name = "OpenCode"
+installed_cmd = "~/.opencode/bin/opencode --version"
+github = "anomalyco/opencode"
+fix = "~/.opencode/bin/opencode upgrade --method curl"
+
+[[app]]
+name = "Android platform tools"
+installed_file = "~/platform-tools/source.properties"
+version_after = "Pkg.Revision="
+android_sdk = "platform-tools"
+fix = "mkdir -p ~/.cache/upcheck && curl -fsSL -o ~/.cache/upcheck/platform-tools.zip https://dl.google.com/android/repository/platform-tools-latest-linux.zip && unzip -oq ~/.cache/upcheck/platform-tools.zip -d ~"
+
+[[app]]
+name = "OpenRGB"
+installed_appimage = "~/AppImages/openrgb.appimage"
+installed_cmd = "~/AppImages/openrgb.appimage --version"
+gitea = "codeberg.org/OpenRGB/OpenRGB"
+asset = ".AppImage"

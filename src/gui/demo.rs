@@ -21,6 +21,14 @@ pub fn rows() -> Vec<Row> {
         Row::new("Hand-installed CLI", "app").note("Nothing to compare against yet."),
         Row::error("Some Repo App", "rpm", "repo.example.com: request timed out after 15 s"),
     ];
+    rows.push(Row::new("Warp", "rpm").versions("0.2026.12.02.08.21.stable_02-1", "0.2026.12.16.08.18.stable_00-1", false).fix("Restart the computer to finish installing 0.2026.12.16.08.18.stable_00-1. It is already staged for the next boot."));
+    rows.push(Row::new("Chat Nightly", "app").versions("2.0.101652", "2.0.102043", false).note("Discord has a newer build, but DemoStore hasn't approved it yet."));
+    rows.push(
+        Row::new("UEFI dbx", "firmware")
+            .versions("20160809", "20260707", false)
+            .note("Secure Boot's list of blocked boot loaders. It can stop a custom boot loader from starting.")
+            .fix("When you are sure, run `fwupdmgr update` in a terminal."),
+    );
     rows[6].latest = Some("0.21.3".into());
     rows[6].status = Status::NotInstalled;
     rows[7].latest = Some("3.2.0".into());
@@ -40,6 +48,8 @@ pub fn rows() -> Vec<Row> {
     for r in &mut rows {
         r.icon = crate::icons::by_name(&r.name).or_else(|| crate::icons::generic(&r.kind));
     }
+    super::sort_rows(&mut rows);
+    crate::category::fill(&mut rows);
     rows
 }
 
