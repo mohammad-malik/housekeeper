@@ -47,8 +47,23 @@ pub fn rows() -> Vec<Row> {
         let v = format!("{}.{}.0", i + 1, i * 3);
         rows.push(Row::new(*n, *k).versions(&v, &v, false));
     }
-    use crate::remove::Removal;
+    add_removals(&mut rows);
+    if std::env::var("HOUSEKEEPER_GUI_DEMO").as_deref() == Ok("clean") {
+        rows.retain(|r| r.status == Status::UpToDate);
+    }
+    // Real icons where this computer has an app by that name; letters for the made-up ones.
     for r in &mut rows {
+        r.icon = crate::icons::by_name(&r.name).or_else(|| crate::icons::generic(&r.kind));
+    }
+    super::sort_rows(&mut rows);
+    crate::category::fill(&mut rows);
+    rows
+}
+
+/// Give the fake apps something to uninstall.
+fn add_removals(rows: &mut [Row]) {
+    use crate::remove::Removal;
+    for r in rows {
         let id = |user| Some(Removal::Flatpak { id: format!("org.example.{}", r.name.replace(' ', "")), branch: Some("stable".into()), user });
         r.remove = match r.kind.as_str() {
             "flatpak system" => id(false),
@@ -58,12 +73,42 @@ pub fn rows() -> Vec<Row> {
             _ => None,
         };
     }
-    if std::env::var("HOUSEKEEPER_GUI_DEMO").as_deref() == Ok("clean") {
-        rows.retain(|r| r.status == Status::UpToDate);
+}
+
+/// A tidy list of well-known apps, for the README's screenshots.
+pub fn showcase() -> Vec<Row> {
+    let new = |name: &str, kind: &str, from: &str, to: &str, fix: &str| Row::new(name, kind).versions(from, to, false).fix(fix);
+    let mut rows = vec![
+        new("Bazzite system image", "system", "45.20261214", "45.20261221", "rpm-ostree upgrade"),
+        new("Firefox", "flatpak system", "146.0", "146.0.1", "flatpak update --system -y org.mozilla.firefox//stable"),
+        new("OBS Studio", "flatpak system", "32.0.2", "32.0.4", "flatpak update --system -y com.obsproject.Studio//stable"),
+        new("LocalSend", "appimage", "1.17.0", "1.18.0", "housekeeper get localsend"),
+        new("VLC", "flatpak system", "3.0.21", "3.0.22", "flatpak update --system -y org.videolan.VLC//stable"),
+        new("UEFI dbx", "firmware", "20250902", "20260707", "When you are sure, run `fwupdmgr update` in a terminal.")
+            .note("Secure Boot's list of blocked boot loaders. It can stop a custom boot loader from starting."),
+    ];
+    let fine = [
+        ("Bitwarden", "flatpak system", "2026.11.1"),
+        ("Filelight", "flatpak system", "26.08.3"),
+        ("Flatseal", "flatpak system", "2.4.0"),
+        ("Gwenview", "flatpak system", "26.08.3"),
+        ("Heroic", "flatpak system", "2.19.0"),
+        ("KCalc", "flatpak system", "26.08.3"),
+        ("Okular", "flatpak system", "26.08.3"),
+        ("Rust", "rustup", "1.92.0"),
+        ("Steam", "rpm", "1.0.0.85"),
+        ("Zed", "flatpak system", "0.217.3"),
+    ];
+    rows.extend(fine.map(|(n, k, v)| Row::new(n, k).versions(v, v, false)));
+    let news = "https://example.com/releases";
+    for r in rows.iter_mut().filter(|r| r.status == Status::Update && r.kind != "firmware") {
+        r.news = Some(news.into());
     }
-    // Real icons where this computer has an app by that name; letters for the made-up ones.
+    add_removals(&mut rows);
     for r in &mut rows {
-        r.icon = crate::icons::by_name(&r.name).or_else(|| crate::icons::generic(&r.kind));
+        // VLC has several menu entries by that name.
+        let vlc = (r.name == "VLC").then(|| crate::icons::flatpak("org.videolan.VLC", false)).flatten();
+        r.icon = vlc.or_else(|| crate::icons::by_name(&r.name)).or_else(|| crate::icons::generic(&r.kind));
     }
     super::sort_rows(&mut rows);
     crate::category::fill(&mut rows);

@@ -119,7 +119,7 @@ fn demo_checked(mode: &str, ignore: &[String]) -> Result<Checked, String> {
     if mode == "error" {
         return Err("sources.toml line 12: expected `=` after key `github`".to_string());
     }
-    let mut rows = demo::rows();
+    let mut rows = if mode == "showcase" { demo::showcase() } else { demo::rows() };
     rows.retain(|r| !ignore.iter().any(|i| i.eq_ignore_ascii_case(&r.name)));
     Ok(Checked { rows, ignored_icons: ignored_icons(ignore, &[]), ignore: ignore.to_vec(), tracked: demo::tracked() })
 }
@@ -356,7 +356,7 @@ pub struct Gui {
     /// The log's length before an entry was added above what is being read, and frames left to measure it.
     log_keep: Option<(Pixels, u8)>,
     checked_at: Option<String>,
-    /// `HOUSEKEEPER_GUI_DEMO=1` (or `=states`, `=log`, `=checking`, `=error`, `=clean`): fake rows and jobs.
+    /// `HOUSEKEEPER_GUI_DEMO=1` (or `=showcase`, `=states`, `=log`, `=checking`, `=error`, `=clean`): fake rows and jobs.
     /// Nothing is run or installed.
     demo: Option<String>,
     view: Page,
@@ -568,12 +568,17 @@ impl Gui {
                 gui.sel = Some("UEFI dbx".into());
                 gui.cursor = gui.sel.clone();
             }
+            Some(v) if v.starts_with("details:") => {
+                gui.view = Page::All;
+                gui.sel = Some(v[8..].to_string());
+                gui.cursor = gui.sel.clone();
+            }
             Some("category") => gui.view = Page::Category(2),
             Some("restart") => gui.ask_restart(window, cx),
             Some(v) if v.starts_with("uninstall:") => {
                 gui.select(&v[10..], cx);
                 // The rows come with the first check; the question is for a picture of it now.
-                if let Some(removal) = demo::rows().into_iter().find(|r| r.name == v[10..]).and_then(|r| r.remove) {
+                if let Some(removal) = demo_checked(gui.demo.as_deref().unwrap_or_default(), &[]).ok().and_then(|c| c.rows.into_iter().find(|r| r.name == v[10..])).and_then(|r| r.remove) {
                     let mut plan = removal.plan();
                     plan.data = matches!(removal, Removal::Flatpak { .. }).then(PathBuf::new);
                     gui.ask(Question::Remove(v[10..].to_string(), plan), window, cx);
