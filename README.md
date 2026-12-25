@@ -46,6 +46,7 @@ Checks ask servers for new versions, so your network speed changes these times.
 - [Where files are kept](#where-files-are-kept)
 - [Limits and exit status](#limits-and-exit-status)
 - [Moving from upcheck](#moving-from-upcheck)
+- [License](#license)
 
 ## What it does
 
@@ -183,6 +184,7 @@ App icons come from the app itself or your icon theme. An app with no icon shows
 | `housekeeper uninstall <name or file>` | Uninstall an app; asks first |
 | `housekeeper mark <name> <version>` | Record a version Housekeeper can't read |
 | `housekeeper config` | Show where `sources.toml` is |
+| `housekeeper --version` | Show the version |
 | `housekeeper --help` | Show help |
 
 Put quotes around names with spaces: `housekeeper mark 'My App' 1.2.3`.
@@ -308,7 +310,7 @@ An entry with the same name or install path as a known app replaces the known on
 | `~/.local/state/housekeeper/activity.json` | The last 30 days of activity |
 | `~/.cache/housekeeper/` | Icons, downloads and saved lookups |
 
-Housekeeper follows `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME`. On first run it creates `sources.toml`, starting from the [copy in this repository](sources.toml).
+Housekeeper follows `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME`. On first run it creates `sources.toml` from the [starter file in this repository](sources.toml). That file tracks no apps, but has examples you can switch on.
 
 ## Limits and exit status
 
@@ -334,3 +336,7 @@ GitHub allows 60 API calls an hour without a token. Checks read the public relea
 ## Moving from upcheck
 
 Housekeeper used to be called upcheck. On first start it copies your settings and history from the old `upcheck` folders. It does this only if the `housekeeper` folder does not exist yet. The old files are left as they are.
+
+## License
+
+Housekeeper is free to use, change and share under the [MIT License](LICENSE).

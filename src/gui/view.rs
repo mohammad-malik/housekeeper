@@ -1149,6 +1149,11 @@ pub(super) fn muted(text: impl Into<SharedString>, cx: &App) -> Div {
     div().text_xs().text_color(Colors::of(cx).quiet).child(text.into())
 }
 
+/// What a page shows when the check found nothing and nothing is tracked.
+pub(super) fn no_apps(cx: &App) -> Div {
+    div().text_color(Colors::of(cx).quiet).child("No apps found yet. To track one, use Add app on the Manage apps page.")
+}
+
 /// An invisible layer that records where its row is drawn, under `key`.
 pub(super) fn track_bounds(bounds: &std::rc::Rc<std::cell::RefCell<HashMap<String, Bounds<Pixels>>>>, key: String) -> Canvas<Option<Bounds<Pixels>>> {
     let bounds = bounds.clone();

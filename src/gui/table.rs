@@ -300,6 +300,9 @@ impl Gui {
         if self.rows.is_empty() && self.checking {
             return div().px(px(lay.pad)).pt_4().child(skeleton(cx));
         }
+        if self.rows.is_empty() && self.error.is_none() {
+            return div().px(px(lay.pad)).py_5().child(no_apps(cx));
+        }
         let groups = self.groups(cx);
         if groups.is_empty() {
             return div().px(px(lay.pad)).py_5().text_color(c.quiet).child("No app matches. Clear the search or the filters to see more.");

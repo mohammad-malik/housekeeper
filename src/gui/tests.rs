@@ -224,6 +224,24 @@ fn add_app_fields_are_named_by_their_labels(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+/// Nothing found and nothing tracked: each page still draws, and Add app is one click away.
+#[gpui_kit::test]
+fn an_empty_list_draws_and_offers_add_app(cx: &mut TestAppContext) {
+    let (window, gui) = open(cx);
+    with(&window, &gui, cx, |g, _, _| {
+        g.rows.clear();
+        g.tracked.clear();
+        g.ignore.clear();
+    });
+    assert!(gui.read_with(cx, |g, _| g.entries().is_empty()));
+    for p in [Page::Updates, Page::All, Page::Manage] {
+        with(&window, &gui, cx, |g, window, cx| g.set_page(p, window, cx));
+        assert_eq!(page(&gui, cx), p);
+    }
+    click(&window, "add-app", cx);
+    assert!(form_open(&gui, cx));
+}
+
 #[gpui_kit::test]
 fn show_log_opens_activity_at_the_failure(cx: &mut TestAppContext) {
     let (window, gui) = open_demo("states", Some(size(px(880.), px(440.))), cx);

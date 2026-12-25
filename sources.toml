@@ -46,3 +46,26 @@ appimage_dirs = ["~/Applications"]
 
 # Names or Flatpak IDs to leave out of the report.
 ignore = []
+
+# Examples. To use one, remove the # at the start of each of its lines and set its
+# installed_ line to where your copy is. Apps you add in the window go below these.
+
+# An AppImage with releases on GitHub.
+#[[app]]
+#name = "LocalSend"
+#installed_appimage = "~/Applications/LocalSend.AppImage"
+#github = "localsend/localsend"
+#asset = "linux-x86-64.AppImage"
+
+# An app whose newest version is in a JSON file: Firefox, unpacked from Mozilla's download.
+#[[app]]
+#name = "Firefox"
+#installed_cmd = "~/.local/opt/firefox/firefox --version"
+#json_url = "https://product-details.mozilla.org/1.0/firefox_versions.json"
+#json_pointer = "/LATEST_FIREFOX_VERSION"
+
+# A program whose newest version is on a page of its own.
+#[[app]]
+#name = "kubectl"
+#installed_cmd = "~/.local/bin/kubectl version --client"
+#text_url = "https://dl.k8s.io/release/stable.txt"

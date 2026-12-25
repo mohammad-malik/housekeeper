@@ -143,6 +143,8 @@ impl Gui {
         if entries.is_empty() {
             if self.checking {
                 list = list.child(skeleton(cx));
+            } else if self.error.is_none() {
+                list = list.child(no_apps(cx));
             }
             return out.child(list);
         }

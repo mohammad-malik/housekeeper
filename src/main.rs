@@ -38,6 +38,7 @@ USAGE
   housekeeper mark <name> <version>
                             Record the installed version of an app Housekeeper can't read
   housekeeper config        Show where the sources file is (created on first run)
+  housekeeper --version     Show the version
 
 Put quotes around names with spaces: housekeeper mark 'Demo VPN' 1.1.3
 
@@ -65,6 +66,10 @@ fn main() {
             print!("{HELP}");
             Ok(0)
         }
+        Some("-V" | "--version") => arity(1, "housekeeper --version").map(|_| {
+            println!("housekeeper {}", env!("CARGO_PKG_VERSION"));
+            0
+        }),
         Some("get") => arity(2, "housekeeper get <name or AppImage file>").and_then(|_| config::load()).and_then(|c| get(&c, &args[1])).map(|_| 0),
         Some("uninstall") => uninstall(&args[1..]).map(|_| 0),
         Some("mark") => arity(3, "housekeeper mark <name> <version>")
@@ -425,6 +430,8 @@ fn report(rows: &[Row], all: bool, p: &Paint) -> String {
             _ => gaps.join(""),
         };
         out.push(p.yellow(&p.bold(&format!("No updates found, but {gaps} (see below)."))));
+    } else if rows.is_empty() {
+        out.push(p.bold("No apps found. Add the ones you want checked to sources.toml."));
     } else {
         out.push(p.green(&p.bold("Everything is up to date.")));
     }
@@ -493,7 +500,8 @@ fn find_app<'a>(cfg: &'a Config, name: &str) -> Result<&'a App, String> {
     let wanted = name.trim().to_lowercase();
     cfg.app.iter().find(|a| a.name.to_lowercase() == wanted).ok_or_else(|| {
         let names: Vec<&str> = cfg.app.iter().map(|a| a.name.as_str()).collect();
-        format!("no app called \"{name}\" in {}. Tracked apps: {}", config::config_path().display(), names.join(", "))
+        let tracked = if names.is_empty() { "none yet".into() } else { names.join(", ") };
+        format!("no app called \"{name}\" in {}. Tracked apps: {tracked}", config::config_path().display())
     })
 }
 

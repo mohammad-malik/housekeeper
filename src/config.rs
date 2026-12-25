@@ -262,8 +262,16 @@ pub fn add_app(text: &str, app: &App) -> Result<String, String> {
     if app.exact {
         table.insert("exact", toml_edit::value(true));
     }
+    // Comments after the last entry (all the examples, in a new file) stay above the new one:
+    // left as the file's ending, they would be written below it.
+    let mut before = doc.trailing().as_str().unwrap_or_default().to_string();
+    doc.set_trailing("");
+    if !before.is_empty() && !before.ends_with('\n') {
+        before.push('\n');
+    }
     // A blank line before it, like the entries written by hand.
-    table.decor_mut().set_prefix("\n");
+    before.push('\n');
+    table.decor_mut().set_prefix(before);
     if !doc.contains_key("app") {
         doc.insert("app", toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new()));
     }
@@ -1160,6 +1168,32 @@ mod tests {
         // Into a file with no apps yet.
         let first = add_app("ignore = []\n", &app).unwrap();
         assert_eq!(parse(&first).unwrap().app.len(), 1);
+        assert_eq!(parse(&add_app("", &app).unwrap()).unwrap().app.len(), 1);
+        // A second app goes below the first, and a comment at the end stays above the new entry.
+        let second = add_app(&out, &App { name: "Bar".into(), ..app.clone() }).unwrap();
+        assert!(second.starts_with(&out) && second[out.len()..].starts_with("\n[[app]]\nname = \"Bar\"\n"), "{second}");
+        let noted = format!("{out}\n# my note");
+        let third = add_app(&noted, &App { name: "Bar".into(), ..app.clone() }).unwrap();
+        assert!(third.starts_with(&format!("{noted}\n\n[[app]]\nname = \"Bar\"\n")), "{third}");
+    }
+
+    /// The starter file with its commented-out examples switched on, as its text says to do it.
+    fn with_examples(text: &str) -> String {
+        let code = |l: &str| l.strip_prefix('#').filter(|r| !r.is_empty() && !r.starts_with(' ')).map(String::from);
+        text.lines().map(|l| code(l).unwrap_or_else(|| l.into()) + "\n").collect()
+    }
+
+    #[test]
+    fn starter_file_tracks_nothing_and_its_examples_work() {
+        let start = parse(DEFAULT_CONFIG).unwrap();
+        assert!(start.app.is_empty() && start.ignore.is_empty());
+        let names = |text: &str| parse(text).unwrap().app.into_iter().map(|a| a.name).collect::<Vec<_>>();
+        assert_eq!(names(&with_examples(DEFAULT_CONFIG)), ["LocalSend", "Firefox", "kubectl"]);
+        // They still work once an app was added and another ignored.
+        let app = App { name: "Foo".into(), installed_rpm: Some("foo".into()), github: Some("foo/foo".into()), ..Default::default() };
+        let used = set_ignored(&add_app(DEFAULT_CONFIG, &app).unwrap(), "Bar", true).unwrap();
+        assert_eq!(names(&used), ["Foo"]);
+        assert_eq!(names(&with_examples(&used)), ["LocalSend", "Firefox", "kubectl", "Foo"]);
     }
 
     #[test]

@@ -29,7 +29,11 @@ impl Gui {
             out = out.child(v_flex().gap_3().child(error_banner(&e, cx)).children(note));
         }
         if self.rows.is_empty() {
-            return if self.checking && self.error.is_none() { out.child(skeleton(cx)) } else { out };
+            return match (&self.error, self.checking) {
+                (Some(_), _) => out,
+                (None, true) => out.child(skeleton(cx)),
+                (None, false) => out.child(no_apps(cx)),
+            };
         }
         let rows = self.shown(cx);
         let count = |fits: fn(Stage) -> bool| rows.iter().filter(|(_, s)| fits(*s)).count();
