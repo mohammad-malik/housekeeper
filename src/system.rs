@@ -3,6 +3,7 @@
 
 use crate::appimage;
 use crate::model::{Row, Status};
+use crate::remove::Removal;
 use crate::upstream;
 use crate::util::{have, run, run_raw};
 use std::collections::{HashMap, HashSet};
@@ -168,6 +169,7 @@ fn flatpak_scope(scope: &str, claimed: &HashSet<String>, ignore: &HashSet<String
         let mut row = Row::new(name, kind.clone());
         row.icon = crate::icons::flatpak(id, label == "user");
         row.installed = Some(version.to_string()).filter(|v| !v.is_empty());
+        row.remove = Some(Removal::Flatpak { id: id.to_string(), branch: Some(branch.to_string()).filter(|b| !b.is_empty()), user: label == "user" });
         if !live.contains(origin) {
             row.status = Status::NoSource;
             row.note = Some(format!(
@@ -177,6 +179,7 @@ fn flatpak_scope(scope: &str, claimed: &HashSet<String>, ignore: &HashSet<String
             row.status = Status::Update;
             row.latest = Some(if new.is_empty() { "newer build".into() } else { new.clone() });
             row.fix = Some(format!("flatpak update {scope} -y {id}//{branch}"));
+            row.news = (origin == "flathub").then(|| format!("https://flathub.org/apps/{id}"));
         } else {
             row.status = Status::UpToDate;
             row.latest = row.installed.clone();
@@ -228,6 +231,10 @@ pub struct StagedState {
     /// Packages layered from a repo in the deployment the next rpm-ostree command starts from (the
     /// pending one, else the running one): `rpm-ostree upgrade` updates them.
     pub repo_rpms: HashSet<String>,
+    /// Every package layered in that deployment, from a repo or a file: what can be uninstalled.
+    pub layered: HashSet<String>,
+    /// Packages the running system still has and the pending deployment doesn't.
+    pub removed: HashSet<String>,
 }
 
 /// Package versions the pending deployment adds, upgrades or downgrades, from `rpm-ostree db diff`:
@@ -274,8 +281,13 @@ fn str_list<'a>(d: &'a serde_json::Value, key: &str) -> Vec<&'a str> {
 fn staged_state_from(booted: Option<&serde_json::Value>, staged: Option<&serde_json::Value>) -> StagedState {
     let repo_rpms: HashSet<String> =
         staged.or(booted).map(|d| str_list(d, "requested-packages").into_iter().map(str::to_string).collect()).unwrap_or_default();
+    let names = |d: &serde_json::Value| -> HashSet<String> {
+        let files = str_list(d, "requested-local-packages").into_iter().filter_map(nevra_name);
+        str_list(d, "requested-packages").into_iter().chain(files).map(str::to_string).collect()
+    };
+    let layered = staged.or(booted).map(names).unwrap_or_default();
     let Some(staged) = staged else {
-        return StagedState { repo_rpms, ..Default::default() };
+        return StagedState { repo_rpms, layered, ..Default::default() };
     };
     let mut staged_rpms = HashSet::new();
     let staged_req: HashSet<&str> = str_list(staged, "requested-packages").into_iter().collect();
@@ -309,7 +321,8 @@ fn staged_state_from(booted: Option<&serde_json::Value>, staged: Option<&serde_j
             }
         }
     }
-    StagedState { pending: true, staged_rpms, repo_rpms, ..Default::default() }
+    let removed = booted.map(names).unwrap_or_default().difference(&layered).cloned().collect();
+    StagedState { pending: true, staged_rpms, repo_rpms, layered, removed, ..Default::default() }
 }
 
 /// The booted rpm-ostree / bootc system image (Bazzite, Silverblue, Kinoite...),
@@ -622,12 +635,12 @@ pub fn distrobox(stopped: bool) -> Vec<Row> {
 /// would otherwise stop to ask and be skipped. Installing still checks every package's signature.
 /// Prints a marker naming the package manager, so start-up chatter before it is ignored.
 const BOX_SCRIPT: &str = "\
-if command -v dnf >/dev/null 2>&1; then echo '@@upcheck dnf'; dnf -q check-update --setopt=metadata_expire=3600 '--setopt=*.repo_gpgcheck=0' </dev/null; s=$?; [ $s -eq 100 ] && s=0; exit $s; \
-elif command -v apt >/dev/null 2>&1; then sudo -n apt-get update -qq --error-on=any >/dev/null 2>&1 || stale=1; echo '@@upcheck apt'; \
+if command -v dnf >/dev/null 2>&1; then echo '@@housekeeper dnf'; dnf -q check-update --setopt=metadata_expire=3600 '--setopt=*.repo_gpgcheck=0' </dev/null; s=$?; [ $s -eq 100 ] && s=0; exit $s; \
+elif command -v apt >/dev/null 2>&1; then sudo -n apt-get update -qq --error-on=any >/dev/null 2>&1 || stale=1; echo '@@housekeeper apt'; \
 [ -n \"$stale\" ] && echo '@@stale'; apt list --upgradable 2>/dev/null; \
-elif command -v checkupdates >/dev/null 2>&1; then echo '@@upcheck pacman'; checkupdates; s=$?; [ $s -eq 2 ] && s=0; exit $s; \
-elif command -v pacman >/dev/null 2>&1; then echo '@@upcheck pacman'; echo '@@stale'; pacman -Qu; s=$?; [ $s -eq 1 ] && s=0; exit $s; \
-else echo '@@upcheck none'; fi";
+elif command -v checkupdates >/dev/null 2>&1; then echo '@@housekeeper pacman'; checkupdates; s=$?; [ $s -eq 2 ] && s=0; exit $s; \
+elif command -v pacman >/dev/null 2>&1; then echo '@@housekeeper pacman'; echo '@@stale'; pacman -Qu; s=$?; [ $s -eq 1 ] && s=0; exit $s; \
+else echo '@@housekeeper none'; fi";
 
 fn distrobox_one(name: &str) -> Row {
     let kind = "distrobox";
@@ -669,7 +682,7 @@ fn distrobox_one(name: &str) -> Row {
 
 /// Why a container's package lists couldn't be refreshed, by package manager.
 fn stale_reason(text: &str) -> &'static str {
-    if text.lines().any(|l| l.trim() == "@@upcheck pacman") {
+    if text.lines().any(|l| l.trim() == "@@housekeeper pacman") {
         "Arch needs pacman-contrib (for checkupdates) in this container to see new updates"
     } else {
         "couldn't refresh the package lists (a mirror is down, or sudo needs a password), so updates may be waiting"
@@ -678,8 +691,8 @@ fn stale_reason(text: &str) -> &'static str {
 
 /// Package names from the script's output, by package manager.
 fn box_packages(text: &str) -> Result<Vec<String>, String> {
-    let mut lines = text.lines().skip_while(|l| !l.starts_with("@@upcheck "));
-    let manager = lines.next().and_then(|l| l.strip_prefix("@@upcheck ")).ok_or("container gave no answer")?.trim();
+    let mut lines = text.lines().skip_while(|l| !l.starts_with("@@housekeeper "));
+    let manager = lines.next().and_then(|l| l.strip_prefix("@@housekeeper ")).ok_or("container gave no answer")?.trim();
     let mut pkgs: Vec<String> = vec![];
     for line in lines {
         let cols: Vec<&str> = line.split_whitespace().collect();
@@ -726,7 +739,7 @@ pub fn appimages(dirs: &[PathBuf], linked: Vec<PathBuf>, claimed: &HashSet<PathB
         return vec![];
     }
     if !have("7z") {
-        return vec![Row::error("AppImages", "appimage", "7z isn't installed, so upcheck can't look inside AppImages")];
+        return vec![Row::error("AppImages", "appimage", "7z isn't installed, so Housekeeper can't look inside AppImages")];
     }
     std::thread::scope(|s| {
         let handles: Vec<_> = files.iter().map(|f| (f, s.spawn(move || appimage_one(f)))).collect();
@@ -752,6 +765,7 @@ pub fn appimages(dirs: &[PathBuf], linked: Vec<PathBuf>, claimed: &HashSet<PathB
 fn appimage_one(path: &Path) -> Row {
     let mut row = appimage_row(path);
     row.icon = crate::icons::appimage(path);
+    row.remove = Some(Removal::AppImage { path: path.to_path_buf() });
     row
 }
 
@@ -777,7 +791,7 @@ fn appimage_row(path: &Path) -> Row {
         row.status = Status::NoSource;
         return row;
     };
-    let (latest, _page) = match upstream::github_latest(&repo) {
+    let (latest, page) = match upstream::github_latest(&repo) {
         Ok(r) => r,
         Err(e) => {
             let mut row = Row::error(name, kind, e);
@@ -785,7 +799,8 @@ fn appimage_row(path: &Path) -> Row {
             return row;
         }
     };
-    let row = Row::new(name, kind);
+    let mut row = Row::new(name, kind);
+    row.news = Some(page);
     let row = match info.version {
         Some(v) => row.versions(&v, &latest, false),
         None => {
@@ -796,7 +811,7 @@ fn appimage_row(path: &Path) -> Row {
         }
     };
     if row.status == Status::Update {
-        // `upcheck get <file>` downloads the release's AppImage over this one.
+        // `housekeeper get <file>` downloads the release's AppImage over this one.
         row.fix(get_fix(path))
     } else {
         row
@@ -805,7 +820,7 @@ fn appimage_row(path: &Path) -> Row {
 
 /// The command that installs the newest release over this AppImage.
 fn get_fix(path: &Path) -> String {
-    format!("upcheck get {}", crate::util::shell_quote(&path.to_string_lossy()))
+    format!("housekeeper get {}", crate::util::shell_quote(&path.to_string_lossy()))
 }
 
 #[cfg(test)]
@@ -850,6 +865,18 @@ mod tests {
     }
 
     #[test]
+    fn knows_what_can_be_uninstalled_and_what_already_was() {
+        let d = |repo: &[&str], files: &[&str]| serde_json::json!({"requested-packages": repo, "requested-local-packages": files});
+        let set = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<HashSet<String>>();
+        let now = d(&["warp-terminal", "gtk3-devel"], &["demochat-0.21.3-1.x86_64"]);
+        let s = staged_state_from(Some(&now), None);
+        assert_eq!((s.layered, s.removed), (set(&["warp-terminal", "gtk3-devel", "demochat"]), set(&[])));
+        // Warp was uninstalled; DemoChat moved from a file to its repo, so it stays.
+        let s = staged_state_from(Some(&now), Some(&d(&["gtk3-devel", "demochat"], &[])));
+        assert_eq!((s.layered, s.removed), (set(&["gtk3-devel", "demochat"]), set(&["warp-terminal"])));
+    }
+
+    #[test]
     fn finds_pending_deployments() {
         let d = |staged: bool, booted: bool, t: u64| serde_json::json!({"staged": staged, "booted": booted, "timestamp": t});
         assert!(pending(&[d(true, false, 2), d(false, true, 1)]).is_some());
@@ -877,14 +904,14 @@ mod tests {
 
     #[test]
     fn parses_container_updates() {
-        let dnf = "Starting container...\n@@upcheck dnf\n\nvim-enhanced.x86_64   2:9.1-1.fc45   updates\npython3.12.x86_64  3.12.8-1  updates\nObsoleting packages\nold.x86_64 1 updates\n";
+        let dnf = "Starting container...\n@@housekeeper dnf\n\nvim-enhanced.x86_64   2:9.1-1.fc45   updates\npython3.12.x86_64  3.12.8-1  updates\nObsoleting packages\nold.x86_64 1 updates\n";
         assert_eq!(box_packages(dnf).unwrap(), vec!["python3.12", "vim-enhanced"]);
-        let apt = "@@upcheck apt\nListing...\nlibc6/stable 2.36-9 amd64 [upgradable from: 2.36-8]\n";
+        let apt = "@@housekeeper apt\nListing...\nlibc6/stable 2.36-9 amd64 [upgradable from: 2.36-8]\n";
         assert_eq!(box_packages(apt).unwrap(), vec!["libc6"]);
-        let pacman = "@@upcheck pacman\nlinux 6.1-1 -> 6.2-1\npython3.12 1 -> 2\n";
+        let pacman = "@@housekeeper pacman\nlinux 6.1-1 -> 6.2-1\npython3.12 1 -> 2\n";
         assert_eq!(box_packages(pacman).unwrap(), vec!["linux", "python3.12"]);
-        assert!(box_packages("@@upcheck dnf\n").unwrap().is_empty());
-        assert!(box_packages("@@upcheck none\n").is_err());
+        assert!(box_packages("@@housekeeper dnf\n").unwrap().is_empty());
+        assert!(box_packages("@@housekeeper none\n").is_err());
         assert!(box_packages("Error: container failed\n").is_err());
     }
 

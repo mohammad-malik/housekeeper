@@ -1,8 +1,8 @@
 [package]
-name = "upcheck"
+name = "housekeeper"
 version = "0.1.0"
 edition = "2024"
-description = "Check every app on this machine for updates: Flatpak, AppImages, Homebrew, rpm-ostree and niche apps."
+description = "Update and uninstall the apps on this machine: Flatpak, AppImages, Homebrew, rpm-ostree and niche apps."
 
 [dependencies]
 async-channel = "2.5"

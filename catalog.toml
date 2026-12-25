@@ -1,4 +1,4 @@
-# Apps upcheck knows how to find and update without being told. Same format as sources.toml.
+# Apps Housekeeper knows how to find and update without being told. Same format as sources.toml.
 # Each is only checked when it is installed at the place given here. An [[app]] in the user's
 # sources.toml with the same name or the same install path wins.
 
@@ -31,7 +31,7 @@ name = "Android platform tools"
 installed_file = "~/platform-tools/source.properties"
 version_after = "Pkg.Revision="
 android_sdk = "platform-tools"
-fix = "mkdir -p ~/.cache/upcheck && curl -fsSL -o ~/.cache/upcheck/platform-tools.zip https://dl.google.com/android/repository/platform-tools-latest-linux.zip && unzip -oq ~/.cache/upcheck/platform-tools.zip -d ~"
+fix = "mkdir -p ~/.cache/housekeeper && curl -fsSL -o ~/.cache/housekeeper/platform-tools.zip https://dl.google.com/android/repository/platform-tools-latest-linux.zip && unzip -oq ~/.cache/housekeeper/platform-tools.zip -d ~"
 
 [[app]]
 name = "OpenRGB"

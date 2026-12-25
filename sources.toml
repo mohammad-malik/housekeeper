@@ -1,6 +1,6 @@
-# upcheck sources
+# Housekeeper sources
 #
-# upcheck already checks these by itself:
+# Housekeeper already checks these by itself:
 #   - Flatpak apps (Flathub and other remotes)
 #   - the system image (rpm-ostree / Bazzite)
 #   - Homebrew
@@ -35,12 +35,12 @@
 #     apt_repo  = "https://.../Packages" + apt_name = "package"
 #     rpm_repo  = "https://.../$basearch"  (+ rpm_name if it differs from installed_rpm)
 #   optional:
-#     asset = "x86_64.flatpak"   # lets `upcheck get <name>` download and install it from GitHub
+#     asset = "x86_64.flatpak"   # lets `housekeeper get <name>` download and install it from GitHub
 #                                # (an AppImage asset also needs installed_appimage: where it goes)
 #     exact = true               # any difference counts as an update (build IDs with hashes)
 #     fix   = "command"          # what to run to update
 #     note  = "text"
-#     icon  = "~/path/to/icon.png"   # or an icon name, if upcheck can't find the app's own
+#     icon  = "~/path/to/icon.png"   # or an icon name, if Housekeeper can't find the app's own
 
 appimage_dirs = ["~/Applications"]
 

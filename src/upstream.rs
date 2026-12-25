@@ -285,6 +285,10 @@ pub(crate) fn parse_oci_ref(image: &str) -> Option<(String, String, String)> {
         return None;
     }
     let (registry, rest) = match image.split_once('/') {
+        // Podman writes Docker Hub's name, but its registry has another address.
+        Some(("docker.io" | "index.docker.io", rest)) => {
+            ("registry-1.docker.io".to_string(), if rest.contains('/') { rest.to_string() } else { format!("library/{rest}") })
+        }
         Some((first, rest)) if first.contains('.') || first.contains(':') || first == "localhost" => {
             (first.to_string(), rest.to_string())
         }
@@ -673,6 +677,9 @@ mod tests {
             parse_oci_ref("ubuntu"),
             Some(("registry-1.docker.io".into(), "library/ubuntu".into(), "latest".into()))
         );
+        for name in ["docker.io/library/postgres:16", "docker.io/postgres:16"] {
+            assert_eq!(parse_oci_ref(name), Some(("registry-1.docker.io".into(), "library/postgres".into(), "16".into())));
+        }
         assert_eq!(
             parse_bearer_challenge(r#"Bearer realm="https://ghcr.io/token",service="ghcr.io",scope="repository:ublue-os/bazzite:pull""#),
             Some(("https://ghcr.io/token".into(), Some("ghcr.io".into()), Some("repository:ublue-os/bazzite:pull".into())))

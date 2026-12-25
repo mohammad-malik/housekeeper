@@ -406,7 +406,7 @@ fn cache_key(path: &Path) -> Option<String> {
     Some(format!("{:016x}", fnv1a(key.as_bytes())))
 }
 
-/// The AppImage's own icon, read out of it without running it and cached under the upcheck cache.
+/// The AppImage's own icon, read out of it without running it and cached under the Housekeeper cache.
 /// A file with no icon is remembered too, so it isn't searched again until it changes.
 pub fn appimage(path: &Path) -> Option<PathBuf> {
     appimage_in(&cache_dir().join("icons"), path, crate::appimage::icon)
@@ -466,7 +466,7 @@ mod tests {
     use super::*;
 
     fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("upcheck-icons-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("housekeeper-icons-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

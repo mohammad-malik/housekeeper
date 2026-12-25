@@ -65,16 +65,18 @@ pub fn save_gui_cache(cache: &GuiCache) {
 
 /// Which updates may run at the same time. Updates in the same lane share a lock (a Flatpak
 /// installation, rpm-ostree, Homebrew), so they run one after another; lanes run side by side.
-/// Each `upcheck get` download is a lane of its own: it locks per app.
+/// Each `housekeeper get` download is a lane of its own: it locks per app.
 pub fn job_domain(cmd: &str) -> String {
-    // First: `with_self` turns `upcheck get x` into `'<path to upcheck>' get x`, and that path
+    // First: `with_self` turns `housekeeper get x` into `'<path to housekeeper>' get x`, and that path
     // could hold any word below.
-    if cmd.contains(" get ") {
+    if cmd.contains(" get ") && !cmd.contains(" uninstall ") {
         return format!("get:{cmd}");
     }
-    if cmd.contains("flatpak update --user") {
+    if cmd.contains(" uninstall --yes ") {
+        "trash".into()
+    } else if cmd.contains("flatpak update --user") || cmd.contains("flatpak uninstall --user") {
         "flatpak-user".into()
-    } else if cmd.contains("flatpak update --system") {
+    } else if cmd.contains("flatpak update --system") || cmd.contains("flatpak uninstall --system") {
         "flatpak-system".into()
     } else if cmd.contains("flatpak") {
         "flatpak".into()
@@ -100,7 +102,6 @@ pub struct Entry {
     pub kind: String,
     pub icon: Option<PathBuf>,
     pub checked: bool,
-    pub tracked: bool,
     /// Another name the ignore list may use for it (a Flatpak ID).
     pub alt: Option<String>,
 }
@@ -118,7 +119,7 @@ pub enum Page {
 /// Where an app stands: which step of the home page it sits in, and its "Next step" in the table.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Stage {
-    /// Has something to press: update, retry, open a page.
+    /// Housekeeper can install it here and now.
     Ready,
     Running,
     /// Downloaded; a restart finishes it.
@@ -129,7 +130,9 @@ pub enum Stage {
     Waiting,
     /// An update only the user should decide on (Secure Boot's list).
     Choice,
-    /// upcheck can't compare versions.
+    /// A newer version the user installs by hand: from its download page, or in a terminal.
+    Yourself,
+    /// Housekeeper can't compare versions.
     Manual,
     /// This check failed.
     Broken,
@@ -139,13 +142,24 @@ pub enum Stage {
 }
 
 impl Stage {
+    /// A newer version is out, but "Update all" leaves it alone.
     pub fn held(self) -> bool {
-        matches!(self, Stage::Waiting | Stage::Choice | Stage::Manual | Stage::Broken)
+        matches!(self, Stage::Yourself | Stage::Waiting | Stage::Choice)
     }
 
-    /// Counts as an update still to come.
+    /// Housekeeper can't tell whether a newer version is out.
+    pub fn unchecked(self) -> bool {
+        matches!(self, Stage::Manual | Stage::Broken)
+    }
+
+    /// Counts as an update: one Housekeeper can install. Every count in the window goes by this.
     pub fn pending(self) -> bool {
-        matches!(self, Stage::Ready | Stage::Running | Stage::Restart | Stage::Waiting | Stage::Choice)
+        matches!(self, Stage::Ready | Stage::Running)
+    }
+
+    /// A newer version is out, whoever installs it.
+    pub fn newer(self) -> bool {
+        self.pending() || matches!(self, Stage::Restart | Stage::Yourself | Stage::Waiting | Stage::Choice)
     }
 }
 
@@ -159,6 +173,7 @@ pub fn stage_of(row: &Row, act: &Action, job: Option<&Job>, skipped: Option<&str
     match row.status {
         Status::Update if row.needs_restart() => Stage::Restart,
         Status::Update if skipped.is_some() && skipped == row.latest.as_deref() => Stage::Skipped,
+        Status::Update if job == Some(&Job::Launched) || matches!(act, Action::Open(_) | Action::Terminal(_)) => Stage::Yourself,
         Status::Update if *act != Action::None => Stage::Ready,
         Status::Update if row.fix.is_some() => Stage::Choice,
         Status::Update if row.note.is_some() => Stage::Waiting,
@@ -177,20 +192,28 @@ pub enum Filter {
     All,
     Updates,
     Restart,
-    You,
+    Held,
+    Unchecked,
     UpToDate,
 }
 
 impl Filter {
-    pub const EACH: [(Filter, &'static str); 5] =
-        [(Filter::All, "All"), (Filter::Updates, "Updates"), (Filter::Restart, "Needs restart"), (Filter::You, "Needs you"), (Filter::UpToDate, "Up to date")];
+    pub const EACH: [(Filter, &'static str); 6] = [
+        (Filter::All, "All"),
+        (Filter::Updates, "Updates"),
+        (Filter::Restart, "Restart"),
+        (Filter::Held, "Held back"),
+        (Filter::Unchecked, "Not checked"),
+        (Filter::UpToDate, "Up to date"),
+    ];
 
     pub fn fits(self, s: Stage) -> bool {
         match self {
             Filter::All => true,
             Filter::Updates => s.pending(),
             Filter::Restart => s == Stage::Restart,
-            Filter::You => matches!(s, Stage::Choice | Stage::Manual | Stage::Broken),
+            Filter::Held => s.held(),
+            Filter::Unchecked => s.unchecked(),
             Filter::UpToDate => matches!(s, Stage::UpToDate | Stage::Done),
         }
     }
@@ -215,10 +238,21 @@ pub struct Saved {
     pub categories: std::collections::BTreeMap<String, String>,
     /// (name, day) of updates that ran here; only today's are kept.
     pub done: Vec<(String, String)>,
+    /// How large the window draws everything; 1 when not set.
+    pub zoom: Option<f32>,
+}
+
+/// The sizes Ctrl + and Ctrl - go through.
+const ZOOMS: [f32; 10] = [0.75, 0.8, 0.9, 1., 1.1, 1.25, 1.5, 1.75, 2., 2.5];
+
+/// The next size up or down from `now`.
+pub fn next_zoom(now: f32, larger: bool) -> f32 {
+    let next = if larger { ZOOMS.iter().find(|z| **z > now + 0.01) } else { ZOOMS.iter().rfind(|z| **z < now - 0.01) };
+    next.copied().unwrap_or(if larger { ZOOMS[ZOOMS.len() - 1] } else { ZOOMS[0] })
 }
 
 fn saved_path() -> PathBuf {
-    crate::util::xdg_dir("XDG_STATE_HOME", "~/.local/state").join("upcheck/window.json")
+    crate::util::xdg_dir("XDG_STATE_HOME", "~/.local/state").join("housekeeper/window.json")
 }
 
 pub fn load_saved() -> Saved {
@@ -244,6 +278,19 @@ pub fn link_in(row: &Row) -> Option<String> {
         .find_map(|w| w.find("https://").map(|i| w[i..].trim_end_matches(['.', ',', ')', ';']).to_string()))
 }
 
+/// About how wide a version is at 12.5 px: digits are wide, dots and dashes are not.
+pub fn version_width(s: &str) -> f32 {
+    s.chars().map(|c| match c { '.' | ',' | ':' | 'i' | 'l' | 'j' => 3.3, '-' | 't' | 'f' | 'r' | '…' => 4.8, _ => 7.1 }).sum()
+}
+
+/// Two versions without the start they share, each beginning with "…", so what differs can be
+/// compared where both don't fit in full. None when they share too little for that to help.
+pub fn version_tails(a: &str, b: &str) -> Option<(String, String)> {
+    let (_, same, new) = version_parts(a, b, usize::MAX);
+    let cut = same.chars().count();
+    (cut > 1 && a.chars().count() > cut && !new.is_empty()).then(|| (format!("…{}", a.chars().skip(cut).collect::<String>()), format!("…{new}")))
+}
+
 /// Two versions for "installed → new": the installed one, the start both share, and what changed.
 /// Long ones are cut at the end, but never so far that the change itself is hidden.
 pub fn version_parts(a: &str, b: &str, max: usize) -> (String, String, String) {
@@ -253,10 +300,10 @@ pub fn version_parts(a: &str, b: &str, max: usize) -> (String, String, String) {
     if b.chars().count() <= max {
         return (elide(a, max), prefix, changed);
     }
-    if cut + 6 <= max {
+    if cut <= 1 {
         return (elide(a, max), prefix, elide(&changed, max - cut));
     }
-    // The shared start alone fills the room: drop it from both.
+    // Too long: the shared start goes first, from both, never what changed.
     let old: String = a.chars().skip(cut).collect();
     (format!("…{}", elide(&old, max - 1)), "…".into(), elide(&changed, max - 1))
 }
@@ -276,7 +323,7 @@ pub fn source_label(kind: &str) -> &'static str {
         "rustup" => "Rustup",
         "npm" => "npm",
         "proton" => "Steam tool",
-        "upcheck" => "upcheck",
+        "housekeeper" => "Housekeeper",
         _ => "Direct download",
     }
 }
@@ -379,11 +426,74 @@ impl Job {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum LogKind {
     Done,
     Failed,
     Output,
+}
+
+/// One line of the activity log: what it is, when ("2026-12-24 07:42"; empty for output), the text.
+pub type LogLine = (LogKind, String, String);
+
+/// Days the activity log goes back.
+const LOG_DAYS: i64 = 30;
+
+/// Where the activity log is kept.
+pub fn log_path() -> PathBuf {
+    crate::util::xdg_dir("XDG_STATE_HOME", "~/.local/state").join("housekeeper/activity.json")
+}
+
+/// What is worth keeping of a log: entries from `since` on, with the end of a failure's output.
+pub fn keep_log(log: &[LogLine], since: &str) -> Vec<LogLine> {
+    const LINES: usize = 20;
+    let mut out: Vec<LogLine> = vec![];
+    let mut i = 0;
+    while i < log.len() {
+        let end = (i + 1..log.len()).find(|n| log[*n].0 != LogKind::Output).unwrap_or(log.len());
+        if log[i].0 != LogKind::Output && log[i].1.as_str() >= since {
+            out.push(log[i].clone());
+            if log[i].0 == LogKind::Failed {
+                out.extend_from_slice(&log[(i + 1).max(end.saturating_sub(LINES))..end]);
+            }
+        }
+        i = end;
+    }
+    out
+}
+
+/// The log of earlier days. A missing or damaged file is an empty log.
+pub fn load_log(path: &Path) -> Vec<LogLine> {
+    let log: Vec<LogLine> = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    keep_log(&log, &days_ago(LOG_DAYS))
+}
+
+/// Best effort: the log is a convenience, and the window has it anyway.
+pub fn save_log(path: &Path, log: &[LogLine]) {
+    if let Ok(bytes) = serde_json::to_vec(&keep_log(log, &days_ago(LOG_DAYS))) {
+        let _ = crate::util::write_cache_atomic(path, &bytes);
+    }
+}
+
+/// The date `n` days ago as YYYY-MM-DD, local time.
+pub fn days_ago(n: i64) -> String {
+    jiff::Zoned::now().date().saturating_sub(jiff::Span::new().days(n)).to_string()
+}
+
+/// The day and time for a log entry.
+pub fn stamp() -> String {
+    format!("{} {}", today(), now())
+}
+
+/// "2026-12-23" → "Yesterday", or "Wednesday 23 December".
+pub fn day_name(day: &str) -> String {
+    if day == today() {
+        return "Today".into();
+    }
+    if day == days_ago(1) {
+        return "Yesterday".into();
+    }
+    day.parse::<jiff::civil::Date>().map(|d| d.strftime("%A %-d %B").to_string()).unwrap_or_else(|_| day.to_string())
 }
 
 /// Format log entries (or a slice covering one entry) as plain text for the clipboard.
@@ -498,7 +608,7 @@ pub fn open_in_editor(path: &Path) -> Result<&'static str, String> {
     Ok(if name == "xdg-open" { "your default editor" } else { name })
 }
 
-/// "flatpak user" → "Flatpak · user", "appimage, may self-update" → "AppImage · updates itself when opened".
+/// "flatpak user" → "Flatpak · user", "appimage, may self-update" → "AppImage · updates itself".
 pub fn kind_label(kind: &str) -> String {
     let (base, extra) = match kind.split_once(", ") {
         Some((b, e)) => (b, Some(e)),
@@ -507,27 +617,16 @@ pub fn kind_label(kind: &str) -> String {
     let mut words = base.splitn(2, ' ');
     let head = words.next().unwrap_or_default();
     let rest = words.next();
-    let name = match head {
-        "flatpak" => "Flatpak".to_string(),
-        "appimage" => "AppImage".to_string(),
-        "brew" => "Homebrew".to_string(),
-        "rpm" => "RPM".to_string(),
-        "system" => "System image".to_string(),
-        "distrobox" => "Distrobox".to_string(),
-        "app" => "App".to_string(),
-        other => {
-            let mut c = other.chars();
-            c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
-        }
-    };
+    // The same names as in the table.
+    let name = source_label(head).to_string();
     let mut out = name;
     if let Some(r) = rest {
         out.push_str(" · ");
-        out.push_str(r);
+        out.push_str(if r == "file" { "from a file" } else { r });
     }
     if let Some(e) = extra {
         out.push_str(" · ");
-        out.push_str(if e == "may self-update" { "updates itself when opened" } else { e });
+        out.push_str(if e == "may self-update" { "updates itself" } else { e });
     }
     out
 }
@@ -544,7 +643,7 @@ pub fn failure_reason(output: &str) -> &'static str {
     if o.contains("password prompt was cancelled") {
         return "the password prompt was cancelled";
     }
-    // upcheck's own download checks first: they name the problem exactly.
+    // Housekeeper's own download checks first: they name the problem exactly.
     if o.contains("different kind of processor") {
         return "the download is for a different processor";
     } else if o.contains("the download is damaged") {
@@ -578,32 +677,87 @@ pub fn elide(s: &str, max: usize) -> String {
         s.to_string()
     } else {
         let cut: String = s.chars().take(max - 1).collect();
-        format!("{cut}…")
+        format!("{}…", cut.trim_end_matches('.'))
     }
 }
 
 // ── Running things ────────────────────────────────────────────────────────────
 
-/// Point `upcheck ...` commands at this binary, which may not be on PATH when launched from a menu.
+/// Point `housekeeper ...` commands at this binary, which may not be on PATH when launched from a menu.
 pub fn with_self(cmd: &str) -> String {
-    match (cmd.strip_prefix("upcheck "), std::env::current_exe()) {
+    match (cmd.strip_prefix("housekeeper "), std::env::current_exe()) {
         (Some(rest), Ok(exe)) => format!("'{}' {rest}", exe.display()),
         _ => cmd.to_string(),
     }
 }
 
-pub fn run_shell(cmd: &str) -> (bool, String) {
-    match Command::new("sh").arg("-c").arg(format!("{{ {cmd}\n}} 2>&1")).stdin(Stdio::null()).output() {
-        Ok(out) => (out.status.success(), clean_output(&String::from_utf8_lossy(&out.stdout))),
+/// The file that asks this window's update of `name` to stop (see `util::STOP_ENV`).
+pub fn stop_file(name: &str) -> PathBuf {
+    let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
+    crate::config::cache_dir().join(format!("stop-{}-{safe}", std::process::id()))
+}
+
+/// Can this running update be stopped now? Only Housekeeper's own downloads, and only while they
+/// download: nothing has been replaced yet. Flatpak, Homebrew and the rest are left to finish.
+pub fn can_stop(action: &Action, line: Option<&String>) -> bool {
+    matches!(action, Action::Run(cmd) if cmd.starts_with("housekeeper get ")) && line.is_some_and(|l| l.starts_with("Downloading "))
+}
+
+pub fn run_shell(cmd: &str, stop: &Path, live: impl FnMut(&str)) -> (bool, String) {
+    let mut sh = Command::new("sh");
+    sh.env(crate::util::STOP_ENV, stop);
+    sh.arg("-c").arg(format!("{{ {cmd}\n}} 2>&1"));
+    match run_live(sh, live) {
+        Ok((ok, out, _)) => (ok, clean_output(&out)),
         Err(e) => (false, e.to_string()),
     }
+}
+
+/// Run a command to its end: did it succeed, its output, its errors. `live` gets the output so
+/// far that is not yet a finished line, plus the lines before it, each time more arrives.
+fn run_live(mut cmd: Command, mut live: impl FnMut(&str)) -> std::io::Result<(bool, String, String)> {
+    use std::io::Read as _;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut err = child.stderr.take().expect("piped");
+    // Read beside the output, so neither pipe can fill up and stop the command.
+    let err = std::thread::spawn(move || {
+        let mut bytes = vec![];
+        let _ = err.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    });
+    let mut out = child.stdout.take().expect("piped");
+    let (mut all, mut told, mut buf) = (vec![], 0, [0u8; 16384]);
+    loop {
+        let n = match out.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        all.extend_from_slice(&buf[..n]);
+        live(&String::from_utf8_lossy(&all[told..]));
+        // The next call starts at the line that is still being written.
+        told = all.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    }
+    let ok = child.wait()?.success();
+    Ok((ok, String::from_utf8_lossy(&all).into_owned(), err.join().unwrap_or_default()))
+}
+
+/// The newest line worth showing of some output: a progress bar gives its percentage.
+pub fn live_line(text: &str) -> Option<String> {
+    text.split(['\n', '\r']).rev().find_map(|l| {
+        let l = last_frame(l);
+        let l = l.trim();
+        let l = if l.starts_with('#') { l.trim_start_matches(['#', ' ', '=', 'O', '-']) } else { l };
+        (!l.is_empty() && !l.starts_with("@@housekeeper")).then(|| l.to_string())
+    })
 }
 
 /// Drop blank lines and curl's progress-bar lines.
 pub fn clean_output(text: &str) -> String {
     text.split(['\n', '\r'])
         .map(last_frame)
-        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#') && !l.trim_end().ends_with('%'))
+        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#') && !l.trim_end().ends_with('%') && !(l.starts_with("Downloading ") && l.ends_with(" MB")))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -628,14 +782,27 @@ pub const CANCELLED: &str = "The password prompt was cancelled, so nothing was c
 
 /// Run several root commands under one `pkexec`, so the user types the password once.
 /// Markers around each command split the output and exit status back out per command.
-pub fn run_admin(cmds: &[String]) -> Vec<(bool, String)> {
+pub fn run_admin(cmds: &[String], mut live: impl FnMut(usize, &str)) -> Vec<(bool, String)> {
     let mut script = String::new();
     for (i, c) in cmds.iter().enumerate() {
         // A newline before "}": a `# comment` at the end of the command must not swallow it.
-        script.push_str(&format!("echo '@@upcheck-job {i}'\n{{ {c}\n}} 2>&1\necho \"@@upcheck-rc {i} $?\"\n"));
+        script.push_str(&format!("echo '@@housekeeper-job {i}'\n{{ {c}\n}} 2>&1\necho \"@@housekeeper-rc {i} $?\"\n"));
     }
-    match Command::new("pkexec").args(["sh", "-c", &script]).stdin(Stdio::null()).output() {
-        Ok(out) => split_admin(&String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr), cmds.len()),
+    let mut pkexec = Command::new("pkexec");
+    pkexec.args(["sh", "-c", &script]);
+    let mut at = 0;
+    let watch = |text: &str| {
+        // Only what follows the last marker belongs to the command running now.
+        let mut mine = text;
+        if let Some(i) = text.rfind("@@housekeeper-job ") {
+            let (head, rest) = text[i + 14..].split_once('\n').unwrap_or((&text[i + 14..], ""));
+            at = head.trim().parse().unwrap_or(at);
+            mine = rest;
+        }
+        live(at, mine);
+    };
+    match run_live(pkexec, watch) {
+        Ok((_, out, err)) => split_admin(&out, &err, cmds.len()),
         Err(e) => vec![(false, format!("couldn't ask for the password: could not start pkexec: {e}")); cmds.len()],
     }
 }
@@ -645,9 +812,9 @@ pub fn split_admin(stdout: &str, stderr: &str, n: usize) -> Vec<(bool, String)> 
     let mut rc: Vec<Option<bool>> = vec![None; n];
     let mut at = None;
     for line in stdout.lines() {
-        if let Some(i) = line.strip_prefix("@@upcheck-job ").and_then(|i| i.trim().parse::<usize>().ok()).filter(|i| *i < n) {
+        if let Some(i) = line.strip_prefix("@@housekeeper-job ").and_then(|i| i.trim().parse::<usize>().ok()).filter(|i| *i < n) {
             at = Some(i);
-        } else if let Some(rest) = line.strip_prefix("@@upcheck-rc ") {
+        } else if let Some(rest) = line.strip_prefix("@@housekeeper-rc ") {
             let mut it = rest.split_whitespace().map(|x| x.parse::<i32>().ok());
             if let (Some(Some(i)), Some(Some(code))) = (it.next(), it.next()) {
                 if let Some(slot) = rc.get_mut(i as usize) {
@@ -733,6 +900,61 @@ pub fn row_note_for(row: &Row, act: &Action) -> Option<String> {
     row.note.clone().or_else(|| row.fix.clone().filter(|_| matches!(act, Action::None)))
 }
 
+/// What a held back app waits for, in a few words: the same ones on every page.
+pub fn held_word(row: &Row, stage: Stage) -> Option<String> {
+    match stage {
+        Stage::Yourself if matches!(row.action(), Action::Open(_)) => Some("Download it yourself".into()),
+        Stage::Yourself => Some("Needs a terminal".into()),
+        // "…, but DemoStore hasn't approved it yet"
+        Stage::Waiting => {
+            let who = row.note.as_deref()?.split_once(" hasn't approved")?.0.split_whitespace().next_back()?;
+            Some(format!("Waiting for {who}"))
+        }
+        _ => None,
+    }
+}
+
+/// Why an app is held back, in one line. The details have the full text.
+pub fn short_reason(row: &Row, stage: Stage) -> String {
+    // Its first sentence says what it is; the risk is what matters here.
+    if row.name == "UEFI dbx" {
+        return "Boot risk".into();
+    }
+    let act = row.action();
+    if stage == Stage::Yourself {
+        return held_word(row, stage).unwrap_or_default();
+    }
+    if let Some(w) = held_word(row, stage) {
+        return w;
+    }
+    let why = row_note_for(row, &act).unwrap_or_default();
+    // "download failed: https://host/path (request timed out)"
+    if stage == Stage::Broken && why.contains("timed out") {
+        let site = why.split_whitespace().map(|w| w.trim_start_matches("https://").split('/').next().unwrap_or_default().trim_end_matches(':')).find(|w| w.contains('.'));
+        return format!("{} didn't answer in time", site.unwrap_or("The server"));
+    }
+    if why.contains(" has no update info inside") {
+        return "The AppImage doesn't say where its updates are".into();
+    }
+    why.split(". ").next().unwrap_or_default().trim_end_matches('.').to_string()
+}
+
+/// The page that says what changed: the release found by the check, or one known for the app.
+pub fn news_page(row: &Row) -> Option<String> {
+    let known = || match row.name.as_str() {
+        "Claude Code" => Some("https://github.com/anthropics/claude-code/releases"),
+        "Warp" => Some("https://docs.warp.dev/changelog"),
+        "Bazzite system image" => Some("https://github.com/ublue-os/bazzite/releases"),
+        _ => None,
+    };
+    row.news.clone().or_else(|| known().map(String::from))
+}
+
+/// The command a fix text puts in backticks, for the user to run.
+pub fn quoted_command(text: &str) -> Option<&str> {
+    text.split('`').nth(1).filter(|c| !c.is_empty())
+}
+
 /// The first letter of a name, for an app with no icon.
 pub fn letter(name: &str) -> String {
     name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into())
@@ -804,7 +1026,7 @@ mod tests {
 
     #[test]
     fn splits_one_password_run_per_command() {
-        let out = "@@upcheck-job 0\nok line\n@@upcheck-rc 0 0\n@@upcheck-job 1\nboom\n@@upcheck-rc 1 3\n";
+        let out = "@@housekeeper-job 0\nok line\n@@housekeeper-rc 0 0\n@@housekeeper-job 1\nboom\n@@housekeeper-rc 1 3\n";
         let r = super::split_admin(out, "", 2);
         assert_eq!(r, vec![(true, "ok line".to_string()), (false, "boom".to_string())]);
         let cancelled = super::split_admin("", "Error executing command as another user: Not authorized", 2);
@@ -830,10 +1052,31 @@ mod tests {
         let s = |x: &str, y: &str, z: &str| (x.to_string(), y.to_string(), z.to_string());
         assert_eq!(v("19.39161.7", "19.56994.1", 18), s("19.39161.7", "19.", "56994.1"));
         assert_eq!(v("20160809", "20260707", 18), s("20160809", "", "20260707"), "no separator: the whole version");
-        assert_eq!(v("0.2026.12.02.08.21.stable_02-1", "0.2026.12.16.08.18.stable_00-1", 18), s("0.2026.12.02.08.2…", "0.2026.12.", "16.08.1…"));
+        assert_eq!(v("0.2026.12.02.08.21.stable_02-1", "0.2026.12.16.08.18.stable_00-1", 18), s("…02.08.21.stable_…", "…", "16.08.18.stable_…"));
         // Only the very end differs: the shared start goes, not the change.
         assert_eq!(v("2026.12.21.2130-8e0c24c29", "2026.12.21.2130-8e0c24d00", 18), s("…8e0c24c29", "…", "8e0c24d00"));
         assert_eq!(v("1.0", "1.0", 18), s("1.0", "1.", "0"));
+        let tails = |a: &str, b: &str| super::version_tails(a, b);
+        assert_eq!(tails("0.2026.12.02.08.21.stable_02-1", "0.2026.12.16.08.18.stable_00-1"), Some(("…02.08.21.stable_02-1".into(), "…16.08.18.stable_00-1".into())));
+        assert_eq!(tails("20160809", "20260707"), None, "nothing shared to drop");
+    }
+
+    #[test]
+    fn a_command_is_told_which_file_stops_it() {
+        let (ok, out) = super::run_shell("echo \"$HOUSEKEEPER_STOP_FILE\"", std::path::Path::new("/x/stop-1-demoapp"), |_| {});
+        assert!(ok && out.trim() == "/x/stop-1-demoapp", "{out}");
+    }
+
+    #[test]
+    fn only_a_download_can_be_stopped() {
+        use crate::model::Action;
+        let (get, flatpak) = (Action::Run("housekeeper get demoapp".into()), Action::Run("flatpak update --user -y org.x".into()));
+        let line = |l: &str| Some(l.to_string());
+        assert!(super::can_stop(&get, line("Downloading 1.0 of 2.0 MB, 50%").as_ref()));
+        assert!(!super::can_stop(&get, line("Installing with Flatpak (user)...").as_ref()), "the swap runs to its end");
+        assert!(!super::can_stop(&get, None));
+        assert!(!super::can_stop(&flatpak, line("Downloading 50%").as_ref()));
+        assert_eq!(super::clean_output("Downloading 1.0 of 2.0 MB, 50%\rDownloading 3 MB\nfailed"), "failed");
     }
 
     #[test]
@@ -841,7 +1084,7 @@ mod tests {
         use super::{Filter, Job, Stage, stage_of};
         use crate::model::Row;
         let at = |r: &Row, job: Option<&Job>, skip: Option<&str>, done: bool| stage_of(r, &r.action(), job, skip, done);
-        let up = Row::new("a", "app").versions("1", "2", false).fix("upcheck get a");
+        let up = Row::new("a", "app").versions("1", "2", false).fix("housekeeper get a");
         assert_eq!(at(&up, None, None, false), Stage::Ready);
         assert_eq!(at(&up, None, Some("2"), false), Stage::Skipped);
         assert_eq!(at(&up, None, Some("1.5"), false), Stage::Ready, "a newer version than the skipped one shows again");
@@ -860,13 +1103,78 @@ mod tests {
         let mut partial = ok.clone();
         partial.partial = true;
         assert_eq!(at(&partial, None, None, false), Stage::Broken, "never call a half-checked app up to date");
-        assert!(Filter::You.fits(Stage::Choice) && !Filter::You.fits(Stage::Waiting) && Filter::Updates.fits(Stage::Waiting));
+        // What Housekeeper can't install itself is held back, and isn't counted as an update.
+        let page = Row::new("c", "app").versions("1", "2", false).fix("Download it from https://example.com/c.");
+        let ask = Row::new("d", "app").versions("1", "2", false).fix("ujust update-d");
+        for s in [at(&page, None, None, false), at(&ask, None, None, false), at(&up, Some(&Job::Launched), None, false)] {
+            assert_eq!(s, Stage::Yourself);
+        }
+        for s in [Stage::Yourself, Stage::Waiting, Stage::Choice] {
+            assert!(Filter::Held.fits(s) && !Filter::Unchecked.fits(s) && !Filter::Updates.fits(s) && !s.pending(), "{s:?}");
+        }
+        // No newer version is known, so nothing is being held back.
+        for s in [Stage::Manual, Stage::Broken] {
+            assert!(Filter::Unchecked.fits(s) && !Filter::Held.fits(s) && !s.pending(), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn held_back_reasons_are_one_short_line() {
+        use super::{Stage, short_reason};
+        use crate::model::Row;
+        let dbx = Row::new("UEFI dbx", "firmware").versions("1", "2", false).note("Secure Boot's list. If you use rEFInd, it can stop.").fix("When you are sure, run it.");
+        assert_eq!(short_reason(&dbx, Stage::Choice), "Boot risk");
+        let wait = Row::new("Discord", "app").versions("1", "2.0", false).note("DemoStore hasn't approved 2.0 yet. Try later.");
+        assert_eq!(short_reason(&wait, Stage::Waiting), "Waiting for DemoStore");
+        let late = Row::error("Repo", "rpm", "download failed: https://repo.example.com/a.rpm (request timed out)");
+        assert_eq!(short_reason(&late, Stage::Broken), "repo.example.com didn't answer in time");
+        let site = Row::new("V", "app").note("example.com doesn't list a version. Look there.");
+        assert_eq!(short_reason(&site, Stage::Manual), "example.com doesn't list a version");
+        // The path of the file comes first in the full text; the reason must not be cut off after it.
+        let bare = Row::new("B", "appimage").note("/home/me/B.AppImage has no update info inside. Add it.");
+        assert_eq!(short_reason(&bare, Stage::Manual), "The AppImage doesn't say where its updates are");
     }
 
     #[test]
     fn saved_choices_survive_missing_fields() {
         let s: super::Saved = serde_json::from_str(r#"{"skipped":{"Warp":"2"}}"#).unwrap();
         assert_eq!((s.skipped["Warp"].as_str(), s.categories.len(), s.done.len()), ("2", 0, 0));
+    }
+
+    #[test]
+    fn a_running_command_is_heard_before_it_ends() {
+        use super::{live_line, run_shell};
+        let start = std::time::Instant::now();
+        let mut heard = vec![];
+        let (ok, out) = run_shell("echo one; sleep 0.3; printf 'two\\rthree'; sleep 0.3; echo; echo four >&2; exit 3", std::path::Path::new(""), |t| heard.push((start.elapsed().as_millis(), live_line(t).unwrap_or_default())));
+        assert_eq!((ok, out.as_str()), (false, "one\ntwo\nthree\nfour"), "the result is the same as without listening");
+        assert_eq!(heard[0].1, "one");
+        assert!(heard[0].0 < 250, "at once, not at the end: {heard:?}");
+        assert!(heard.iter().any(|(t, l)| l == "three" && *t < 550), "a line without an end too: {heard:?}");
+        assert_eq!(live_line("######      45.3%").as_deref(), Some("45.3%"));
+        assert_eq!(live_line("\n@@housekeeper-rc 0 0\n"), None);
+        // More than a pipe holds, on both sides.
+        let (ok, out) = run_shell("head -c 300000 /dev/zero | tr '\\0' 'x'; echo; echo end", std::path::Path::new(""), |_| {});
+        assert!(ok && out.ends_with("end") && out.len() > 300000);
+    }
+
+    #[test]
+    fn the_log_keeps_a_month_and_only_the_output_of_failures() {
+        use super::{LogKind::*, day_name, days_ago, keep_log};
+        let line = |k, t: &str, l: &str| (k, t.to_string(), l.to_string());
+        let mut log = vec![line(Done, "2026-01-01 10:00", "Old updated"), line(Output, "", "x"), line(Done, "2026-02-01 10:00", "New updated"), line(Output, "", "y"), line(Failed, "2026-02-02 10:00", "Bad failed")];
+        log.extend((0..30).map(|i| line(Output, "", &i.to_string())));
+        let kept = keep_log(&log, "2026-01-15");
+        assert_eq!(kept.iter().filter(|l| l.0 != Output).map(|l| l.2.as_str()).collect::<Vec<_>>(), ["New updated", "Bad failed"]);
+        assert_eq!((kept.len(), kept[2].2.as_str(), kept.last().unwrap().2.as_str()), (22, "10", "29"), "the end of the output");
+        assert_eq!(keep_log(&kept, "2026-01-15"), kept, "keeping twice changes nothing");
+        let path = std::env::temp_dir().join(format!("housekeeper-log-{}/activity.json", std::process::id()));
+        let log = vec![line(Done, &super::stamp(), "New updated from 1 to 2")];
+        super::save_log(&path, &log);
+        assert_eq!(super::load_log(&path), log, "the next start reads it back");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        assert!(super::load_log(&path).is_empty(), "no file is an empty log");
+        assert_eq!((day_name(&days_ago(1)).as_str(), day_name("2020-12-23").as_str()), ("Yesterday", "Wednesday 23 December"));
     }
 
     #[test]
@@ -888,11 +1196,11 @@ mod tests {
         assert_eq!(job_domain("brew upgrade btop"), "brew");
         assert_eq!(job_domain("distrobox upgrade --all"), "distrobox");
         assert_eq!(job_domain("ujust update"), "other:ujust update");
-        // Each download is its own lane, before upcheck's path is put in and after.
-        let (a, b) = (job_domain("upcheck get demomusic"), job_domain("upcheck get demochat"));
+        // Each download is its own lane, before Housekeeper's path is put in and after.
+        let (a, b) = (job_domain("housekeeper get demomusic"), job_domain("housekeeper get demochat"));
         assert!(a.starts_with("get:") && a != b);
-        assert!(job_domain("'/opt/flatpak-tools/upcheck' get demomusic").starts_with("get:"));
-        assert!(job_domain("'/usr/bin/upcheck' get demomusic").starts_with("get:"));
+        assert!(job_domain("'/opt/flatpak-tools/housekeeper' get demomusic").starts_with("get:"));
+        assert!(job_domain("'/usr/bin/housekeeper' get demomusic").starts_with("get:"));
     }
 
     #[test]

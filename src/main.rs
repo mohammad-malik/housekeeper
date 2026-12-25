@@ -1,4 +1,4 @@
-//! upcheck: one command that checks every app on this machine for updates.
+//! Housekeeper: one command that checks every app on this machine for updates.
 
 mod appimage;
 mod category;
@@ -6,6 +6,7 @@ mod config;
 mod gui;
 mod icons;
 mod model;
+mod remove;
 mod scan;
 mod system;
 mod upstream;
@@ -13,28 +14,32 @@ mod util;
 
 use config::{App, Config};
 use model::{Row, Status};
+use remove::Removal;
 use std::collections::HashSet;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use util::expand;
 
 const HELP: &str = "\
-upcheck: check every app on this machine for updates
+Housekeeper: check every app on this machine for updates
 
 USAGE
-  upcheck                 Check everything; show what needs updating
-  upcheck gui             Open the window version
-  upcheck --all           Also list every up-to-date app with its version
-  upcheck --distrobox     Also check inside stopped Distrobox containers (starts them)
-  upcheck --json          Print results as JSON
-  upcheck get <name>      Download and install the latest release of a tracked app
-  upcheck get <file.AppImage>
-                          Replace an AppImage with its newest GitHub release
-  upcheck mark <name> <version>
-                          Record the installed version of an app upcheck can't read
-  upcheck config          Show where the sources file is (created on first run)
+  housekeeper               Check everything; show what needs updating
+  housekeeper gui           Open the window version
+  housekeeper --all         Also list every up-to-date app with its version
+  housekeeper --distrobox   Also check inside stopped Distrobox containers (starts them)
+  housekeeper --json        Print results as JSON
+  housekeeper get <name>    Download and install the latest release of a tracked app
+  housekeeper get <file.AppImage>
+                            Replace an AppImage with its newest GitHub release
+  housekeeper uninstall <name or file.AppImage>
+                            Uninstall a Flatpak, AppImage or layered RPM; asks first
+                            (--yes: don't ask; --data: a Flatpak's settings go too)
+  housekeeper mark <name> <version>
+                            Record the installed version of an app Housekeeper can't read
+  housekeeper config        Show where the sources file is (created on first run)
 
-Put quotes around names with spaces: upcheck mark 'Demo VPN' 1.1.3
+Put quotes around names with spaces: housekeeper mark 'Demo VPN' 1.1.3
 
 Niche apps (no auto-update, installed from a file, custom website) go in
 sources.toml. Set GITHUB_TOKEN to lift GitHub's limit of 60 API calls an hour
@@ -50,6 +55,7 @@ struct Opts {
 }
 
 fn main() {
+    config::adopt_old_files();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arity = |n: usize, usage: &str| -> Result<(), String> {
         if args.len() == n { Ok(()) } else { Err(format!("usage: {usage}  (put quotes around names with spaces)")) }
@@ -59,13 +65,14 @@ fn main() {
             print!("{HELP}");
             Ok(0)
         }
-        Some("get") => arity(2, "upcheck get <name or AppImage file>").and_then(|_| config::load()).and_then(|c| get(&c, &args[1])).map(|_| 0),
-        Some("mark") => arity(3, "upcheck mark <name> <version>")
+        Some("get") => arity(2, "housekeeper get <name or AppImage file>").and_then(|_| config::load()).and_then(|c| get(&c, &args[1])).map(|_| 0),
+        Some("uninstall") => uninstall(&args[1..]).map(|_| 0),
+        Some("mark") => arity(3, "housekeeper mark <name> <version>")
             .and_then(|_| config::load())
             .and_then(|c| mark(&c, &args[1], &args[2]))
             .map(|_| 0),
-        Some("gui") => arity(1, "upcheck gui").and_then(|_| gui::run()).map(|_| 0),
-        Some("config") => arity(1, "upcheck config").and_then(|_| config::load()).map(|_| {
+        Some("gui") => arity(1, "housekeeper gui").and_then(|_| gui::run()).map(|_| 0),
+        Some("config") => arity(1, "housekeeper config").and_then(|_| config::load()).map(|_| {
             println!("{}", config::config_path().display());
             0
         }),
@@ -73,7 +80,7 @@ fn main() {
             let unknown: Vec<&String> =
                 args.iter().filter(|a| !["--all", "-a", "--json", "--distrobox"].contains(&a.as_str())).collect();
             if let Some(a) = unknown.first() {
-                Err(format!("unknown option {a}. Run `upcheck --help`."))
+                Err(format!("unknown option {a}. Run `housekeeper --help`."))
             } else {
                 let has = |f: &str| args.iter().any(|a| a == f);
                 let opts = Opts { all: has("--all") || has("-a"), json: has("--json"), distrobox: has("--distrobox") };
@@ -84,7 +91,7 @@ fn main() {
     match result {
         Ok(code) => std::process::exit(code),
         Err(e) => {
-            eprintln!("upcheck: {e}");
+            eprintln!("housekeeper: {e}");
             std::process::exit(1);
         }
     }
@@ -132,6 +139,7 @@ fn check_apps(apps: &[&App], state: &config::State, on_row: impl Fn(&Row) + Sync
                 let job = s.spawn(move || {
                     let mut row = if app.installed_rpm.is_some() { app.check_lazy(state, rpms) } else { app.check_with_env(state, none) };
                     row.icon = icons::for_app(app);
+                    row.remove = remove::tracked(app, &row);
                     on_row(&row);
                     row
                 });
@@ -141,7 +149,7 @@ fn check_apps(apps: &[&App], state: &config::State, on_row: impl Fn(&Row) + Sync
         jobs.into_iter()
             .map(|(app, job)| {
                 job.join().unwrap_or_else(|_| {
-                    let row = Row::error(&app.name, "upcheck", "this check crashed");
+                    let row = Row::error(&app.name, "housekeeper", "this check crashed");
                     on_row(&row);
                     row
                 })
@@ -155,10 +163,20 @@ fn check_apps(apps: &[&App], state: &config::State, on_row: impl Fn(&Row) + Sync
 /// (hiding the Update button, which would fail against the staged deployment); otherwise note that
 /// a restart is pending.
 fn note_restart(rows: &mut [Row], staged: &system::StagedState, apps: &[App]) {
-    for r in rows.iter_mut().filter(|r| r.kind == "rpm" && r.status == Status::Update) {
+    for r in rows.iter_mut().filter(|r| r.kind == "rpm" && r.status != Status::NotInstalled) {
         let Some(pkg) = apps.iter().find(|a| a.name.eq_ignore_ascii_case(&r.name)).and_then(|a| a.installed_rpm.as_deref()) else {
             continue;
         };
+        if staged.removed.contains(pkg) {
+            (r.status, r.latest, r.note, r.news) = (Status::Update, None, None, None);
+            r.fix = Some("Restart the computer to finish uninstalling it.".into());
+            continue;
+        }
+        // One that came with the system image can't be uninstalled this way.
+        r.remove = staged.layered.contains(pkg).then(|| Removal::Rpm { package: pkg.to_string() });
+        if r.status != Status::Update {
+            continue;
+        }
         // Already layered from its repo: `rpm-ostree upgrade` updates it. A fix written for
         // switching from a local RPM file (`--uninstall $(rpm -q ...)`) would now fail.
         if staged.repo_rpms.contains(pkg) {
@@ -201,7 +219,7 @@ pub fn collect_streaming(cfg: &Config, distrobox: bool, on_batch: impl Fn(Vec<Ro
     let dirs = scan::appimage_dirs(&cfg.appimage_dirs);
     let (state, state_error) = match config::load_state() {
         Ok(s) => (s, None),
-        Err(e) => (config::State::new(), Some(Row::error("upcheck saved versions", "upcheck", e))),
+        Err(e) => (config::State::new(), Some(Row::error("Housekeeper saved versions", "housekeeper", e))),
     };
     let apps: Vec<&App> = tracked(cfg, &ignore).collect();
     let shown = |r: &Row| !ignore.contains(&r.name.to_lowercase());
@@ -244,9 +262,9 @@ pub fn collect_streaming(cfg: &Config, distrobox: bool, on_batch: impl Fn(Vec<Ro
         // A crashed check shows up as an error instead of silently vanishing.
         let mut rows: Vec<Row> = jobs
             .into_iter()
-            .flat_map(|(name, j)| j.join().unwrap_or_else(|_| emit(vec![Row::error(name, "upcheck", "this check crashed")])))
+            .flat_map(|(name, j)| j.join().unwrap_or_else(|_| emit(vec![Row::error(name, "housekeeper", "this check crashed")])))
             .collect();
-        rows.extend(tracked.join().unwrap_or_else(|_| emit(vec![Row::error("Tracked apps", "upcheck", "this check crashed")])));
+        rows.extend(tracked.join().unwrap_or_else(|_| emit(vec![Row::error("Tracked apps", "housekeeper", "this check crashed")])));
         rows
     });
     let staged = staged_state.into_inner().unwrap_or_default();
@@ -257,7 +275,7 @@ pub fn collect_streaming(cfg: &Config, distrobox: bool, on_batch: impl Fn(Vec<Ro
             r.note = Some("installed version unknown, and the saved-versions file is damaged (see below).".into());
         }
         for r in rows.iter_mut().filter(|r| r.status == Status::Error) {
-            if let Some(n) = r.note.as_mut().filter(|n| n.contains("`upcheck mark")) {
+            if let Some(n) = r.note.as_mut().filter(|n| n.contains("`housekeeper mark")) {
                 n.push_str(" First fix the saved-versions file (see below).");
             }
         }
@@ -272,7 +290,7 @@ pub fn collect_streaming(cfg: &Config, distrobox: bool, on_batch: impl Fn(Vec<Ro
 }
 
 /// Check only the named tracked apps again (any case), e.g. right after one was updated.
-/// Ignored apps are left out. Asks about a pending restart only if an RPM row has an update.
+/// Ignored apps are left out. Asks about a pending restart only if one of them is an installed RPM.
 pub fn recheck_tracked_apps(cfg: &Config, names: &[String]) -> Vec<Row> {
     let wanted: HashSet<String> = names.iter().map(|n| n.trim().to_lowercase()).collect();
     let ignore = ignore_set(cfg);
@@ -282,7 +300,7 @@ pub fn recheck_tracked_apps(cfg: &Config, names: &[String]) -> Vec<Row> {
     }
     let state = config::load_state().unwrap_or_default();
     let mut rows = check_apps(&apps, &state, |_| {});
-    if rows.iter().any(|r| r.kind == "rpm" && r.status == Status::Update) {
+    if rows.iter().any(|r| r.kind == "rpm" && r.status != Status::NotInstalled) {
         let staged = system::staged_state();
         note_restart(&mut rows, &staged, &cfg.app);
     }
@@ -340,7 +358,7 @@ fn check(cfg: &Config, opts: &Opts) -> i32 {
         let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
         report(&rows, opts.all, &Paint(color))
     };
-    // A closed pipe (`upcheck | head`) is not worth a panic.
+    // A closed pipe (`housekeeper | head`) is not worth a panic.
     let mut out = std::io::stdout().lock();
     let _ = out.write_all(text.as_bytes()).and_then(|_| out.flush());
     exit_code(&rows)
@@ -387,7 +405,8 @@ fn report(rows: &[Row], all: bool, p: &Paint) -> String {
     if !updates.is_empty() {
         out.push(p.yellow(&p.bold(&format!("Updates available ({})", updates.len()))));
         for r in &updates {
-            line(&mut out, r, format!("{} → {}", v(&r.installed), p.bold(&v(&r.latest))));
+            let to = if r.leaving() { "uninstalled".to_string() } else { v(&r.latest) };
+            line(&mut out, r, format!("{} → {}", v(&r.installed), p.bold(&to)));
         }
     } else if failed + unknown + sourceless > 0 {
         let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
@@ -448,7 +467,7 @@ fn report(rows: &[Row], all: bool, p: &Paint) -> String {
         } else {
             let names: Vec<&str> = ok.iter().map(|r| r.name.as_str()).collect();
             out.push(format!("  {}", p.dim(&wrap(&names.join(", "), 76).join("\n  "))));
-            out.push(format!("  {}", p.dim("Run `upcheck --all` to see versions.")));
+            out.push(format!("  {}", p.dim("Run `housekeeper --all` to see versions.")));
         }
     }
     out.join("\n") + "\n"
@@ -478,6 +497,55 @@ fn find_app<'a>(cfg: &'a Config, name: &str) -> Result<&'a App, String> {
     })
 }
 
+/// `housekeeper uninstall`: ask, then take the app off this computer.
+fn uninstall(args: &[String]) -> Result<(), String> {
+    let (flags, names): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| a.starts_with("--"));
+    if let Some(f) = flags.iter().find(|f| !["--yes", "--data"].contains(&f.as_str())) {
+        return Err(format!("unknown option {f}. Run `housekeeper --help`."));
+    }
+    let [name] = names[..] else {
+        return Err("usage: housekeeper uninstall [--yes] [--data] <name or AppImage file>  (put quotes around names with spaces)".into());
+    };
+    let has = |f: &str| flags.iter().any(|a| *a == f);
+    let file = Path::new(name);
+    let removal = if scan::is_appimage(file) && file.is_file() {
+        Removal::AppImage { path: std::path::absolute(file).map_err(|e| format!("{name}: {e}"))? }
+    } else {
+        let rows = collect(&config::load()?, false);
+        let row = rows
+            .into_iter()
+            .find(|r| r.name.eq_ignore_ascii_case(name.trim()) || matches!(&r.remove, Some(Removal::Flatpak { id, .. }) if id.eq_ignore_ascii_case(name.trim())))
+            .ok_or_else(|| format!("no app called \"{name}\". `housekeeper --all` lists them."))?;
+        row.remove.ok_or_else(|| format!("Housekeeper can't uninstall {} ({})", row.name, row.kind))?
+    };
+    let plan = removal.plan();
+    if has("--data") && plan.data.is_none() {
+        return Err(format!("Housekeeper doesn't know a settings folder for {name}. Leave out --data to uninstall the app alone."));
+    }
+    let data = plan.data.as_deref().filter(|_| has("--data"));
+    if !has("--yes") {
+        println!("{}", plan.goes.join("\n"));
+        match (&plan.data, data) {
+            (_, Some(d)) => println!("To the trash as well: {}", d.display()),
+            (Some(d), None) => println!("Its settings stay in {}", d.display()),
+            _ => {}
+        }
+        print!("Uninstall {name}? [y/N] ");
+        let _ = std::io::stdout().flush();
+        let mut answer = String::new();
+        let _ = std::io::stdin().read_line(&mut answer);
+        if !["y", "yes"].contains(&answer.trim().to_lowercase().as_str()) {
+            println!("Nothing was changed.");
+            return Ok(());
+        }
+    }
+    if let Removal::AppImage { path } = &removal {
+        return remove::appimage(path);
+    }
+    let done = std::process::Command::new("sh").arg("-c").arg(removal.command(data)).status().map_err(|e| e.to_string())?;
+    if done.success() { Ok(()) } else { Err(format!("couldn't uninstall {name}")) }
+}
+
 /// Record the installed version of a tracked app, tied to its AppImage file if it has one.
 fn mark(cfg: &Config, name: &str, version: &str) -> Result<(), String> {
     let app = find_app(cfg, name)?;
@@ -486,17 +554,17 @@ fn mark(cfg: &Config, name: &str, version: &str) -> Result<(), String> {
         return Err("the version can't be empty".into());
     }
     if !app.exact && !util::has_number(&version) {
-        return Err(format!("\"{version}\" has no number, so upcheck couldn't compare it. Use the version the app shows, e.g. 1.2.3."));
+        return Err(format!("\"{version}\" has no number, so Housekeeper couldn't compare it. Use the version the app shows, e.g. 1.2.3."));
     }
     let file = app.installed_appimage.as_deref().map(expand).filter(|p| p.is_file());
     config::save_state_version(&app.name, &version, file.as_deref())?;
     println!("Recorded {} as version {version}.", app.name);
-    // Say so when upcheck reads a different version itself, since that one wins.
+    // Say so when Housekeeper reads a different version itself, since that one wins.
     let state = config::load_state()?;
     match app.detected_version(&state) {
         None => println!("Note: {} isn't installed where sources.toml says, so this has no effect yet.", app.name),
         Some(Some(v)) if !app.same_version(&v, &version) => println!(
-            "Note: upcheck reads version {v} from the app itself, and that takes priority over this record."
+            "Note: Housekeeper reads version {v} from the app itself, and that takes priority over this record."
         ),
         _ => {}
     }
@@ -515,7 +583,7 @@ fn get(cfg: &Config, name: &str) -> Result<(), String> {
     let suffix = app.asset.clone().or_else(|| app.apt_repo.as_ref().map(|_| ".deb".to_string()));
     let (Some(repo), Some(suffix)) = (app.github.as_ref().or(app.gitea.as_ref()).or(app.apt_repo.as_ref()), &suffix) else {
         return Err(format!(
-            "{} has no `github` and `asset` in sources.toml, so upcheck can't download it.{}",
+            "{} has no `github` and `asset` in sources.toml, so Housekeeper can't download it.{}",
             app.name,
             app.fix.as_deref().map(|f| format!(" To update: {f}")).unwrap_or_default()
         ));
@@ -528,7 +596,7 @@ fn get(cfg: &Config, name: &str) -> Result<(), String> {
     let lock_path = cache.join(format!("get-{safe}.lock"));
     let lock = std::fs::File::create(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
     if lock.try_lock().is_err() {
-        println!("Another `upcheck get {}` is running; waiting for it...", config::shell_word(&app.name));
+        println!("Another `housekeeper get {}` is running; waiting for it...", config::shell_word(&app.name));
         lock.lock().map_err(|e| format!("couldn't lock {}: {e}", lock_path.display()))?;
     }
 
@@ -575,7 +643,7 @@ fn get(cfg: &Config, name: &str) -> Result<(), String> {
         ("appimage", Some(p)) => Some(std::fs::canonicalize(expand(p)).unwrap_or_else(|_| expand(p))),
         ("appimage", None) => {
             return Err(format!(
-                "{} has no installed_appimage in sources.toml, so upcheck wouldn't find the AppImage after \
+                "{} has no installed_appimage in sources.toml, so Housekeeper wouldn't find the AppImage after \
                  installing it. Add e.g. installed_appimage = \"~/Applications/{}\"",
                 app.name,
                 file.to_string_lossy()
@@ -609,7 +677,7 @@ fn get_into(
     match (kind, target) {
         ("flatpak", _) => {
             let scope = flatpak_scope(app.installed_flatpak.as_deref());
-            // Parallel `upcheck get` downloads can finish together; serialize only the Flatpak install step per scope.
+            // Parallel `housekeeper get` downloads can finish together; serialize only the Flatpak install step per scope.
             let fp_lock_path = config::cache_dir().join(format!("flatpak-install-{}.lock", &scope[2..]));
             let _fp_lock = std::fs::File::create(&fp_lock_path).ok().map(|f| {
                 let _ = f.lock();
@@ -645,7 +713,7 @@ fn get_into(
         _ => {
             let keep = config::cache_dir().join(file);
             std::fs::rename(&tmp, &keep).map_err(|e| format!("{}: {e}", keep.display()))?;
-            println!("Saved to {}. upcheck can't install this kind of file; install it by hand.", keep.display());
+            println!("Saved to {}. Housekeeper can't install this kind of file; install it by hand.", keep.display());
             return Ok(());
         }
     }
@@ -661,7 +729,7 @@ fn install_deb(deb: &Path, link: &Path, version: &str, work: &Path) -> Result<()
     // The link's own target, not the final file: a package may link inside itself.
     let target = std::fs::read_link(link).map_err(|e| failed(link, e))?;
     let (old_dir, inside, new_name) = versioned_dir(&target, version).ok_or_else(|| {
-        format!("{} doesn't point into a folder with a version in its name, so upcheck can't tell where to install", link.display())
+        format!("{} doesn't point into a folder with a version in its name, so Housekeeper can't tell where to install", link.display())
     })?;
     let parent = old_dir.parent().ok_or("bad install path")?;
     util::writable_dir(parent)?;
@@ -676,7 +744,7 @@ fn install_deb(deb: &Path, link: &Path, version: &str, work: &Path) -> Result<()
     if !status.success() {
         return Err("couldn't read the .deb".into());
     }
-    let staging = parent.join(format!(".{new_name}.upcheck-{}", std::process::id()));
+    let staging = parent.join(format!(".{new_name}.housekeeper-{}", std::process::id()));
     std::fs::create_dir_all(&staging).map_err(|e| failed(&staging, e))?;
     let place = || -> Result<(), String> {
         util::run(300, "tar", &["-xf", &data.to_string_lossy(), "--no-same-owner", "-C", &staging.to_string_lossy()])?;
@@ -688,7 +756,7 @@ fn install_deb(deb: &Path, link: &Path, version: &str, work: &Path) -> Result<()
         }
         std::fs::rename(&staging, &new_dir).map_err(|e| failed(&new_dir, e))?;
         // A new link renamed over the old one: there is never a moment without it.
-        let tmp = link.with_file_name(format!(".upcheck-link-{}", std::process::id()));
+        let tmp = link.with_file_name(format!(".housekeeper-link-{}", std::process::id()));
         std::os::unix::fs::symlink(new_dir.join(&inside), &tmp).and_then(|_| std::fs::rename(&tmp, link)).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             let _ = std::fs::remove_dir_all(&new_dir);
@@ -723,7 +791,7 @@ fn fetch(name: &str, version: &str, asset: &upstream::Asset, file: &std::ffi::Os
         (Some(_), _) => println!("Checksum matches the published one."),
         (None, "appimage") => println!("The release lists no checksum for this file, so only its contents were checked."),
         (None, "flatpak") => println!("The release lists no checksum for this file; Flatpak checks the bundle as it installs."),
-        (None, _) => println!("The release lists no checksum for this file, so upcheck could not verify it."),
+        (None, _) => println!("The release lists no checksum for this file, so Housekeeper could not verify it."),
     }
     Ok(tmp)
 }
@@ -741,7 +809,7 @@ fn get_appimage_file(path: &Path) -> Result<(), String> {
     }
     let repo = info.github.ok_or_else(|| {
         format!(
-            "{} names no GitHub repo inside, so upcheck can't tell where to download it. \
+            "{} names no GitHub repo inside, so Housekeeper can't tell where to download it. \
              Add it to sources.toml with `github`, `asset` and `installed_appimage`.",
             target.display()
         )
@@ -756,7 +824,7 @@ fn get_appimage_file(path: &Path) -> Result<(), String> {
     let lock_path = cache.join(format!("get-file{safe}.lock"));
     let lock = std::fs::File::create(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
     if lock.try_lock().is_err() {
-        println!("Another `upcheck get` for {} is running; waiting for it...", target.display());
+        println!("Another `housekeeper get` for {} is running; waiting for it...", target.display());
         lock.lock().map_err(|e| format!("couldn't lock {}: {e}", lock_path.display()))?;
     }
 
@@ -812,7 +880,7 @@ fn pick_appimage<'a>(assets: &'a [upstream::Asset], arch: &str) -> Result<&'a up
         ([], _) => Err(format!("it has no AppImage for {arch}")),
         ([one], _) | (_, [one]) => Ok(one),
         _ => Err(format!(
-            "it has several AppImages ({}), so upcheck can't tell which one is yours. \
+            "it has several AppImages ({}), so Housekeeper can't tell which one is yours. \
              Add the app to sources.toml with the `asset` ending to download.",
             images.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")
         )),
@@ -870,7 +938,7 @@ fn verify_with_sha(path: &Path, sha256: Option<&str>, downloaded_sha: Option<&st
     Ok(())
 }
 
-/// This computer's ELF machine number, for the processors upcheck knows.
+/// This computer's ELF machine number, for the processors Housekeeper knows.
 fn host_machine() -> Option<u16> {
     match std::env::consts::ARCH {
         "x86_64" => Some(0x3e),
@@ -953,7 +1021,7 @@ fn replace_file_inner(new: &Path, target: &Path, move_new: bool) -> Result<Swap,
     let dir = target.parent().ok_or("bad install path")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let name = target.file_name().ok_or("bad install path")?.to_string_lossy().into_owned();
-    let staging = dir.join(format!(".{name}.upcheck-{}", std::process::id()));
+    let staging = dir.join(format!(".{name}.housekeeper-{}", std::process::id()));
     let stage = || -> std::io::Result<()> {
         if !move_new || std::fs::rename(new, &staging).is_err() {
             std::fs::copy(new, &staging)?;
@@ -970,7 +1038,7 @@ fn replace_file_inner(new: &Path, target: &Path, move_new: bool) -> Result<Swap,
     if let Some(b) = &backup {
         // Set an earlier backup aside rather than delete it, in case this swap is undone.
         if b.symlink_metadata().is_ok() {
-            let aside = dir.join(format!(".{name}.old.upcheck-{}", std::process::id()));
+            let aside = dir.join(format!(".{name}.old.housekeeper-{}", std::process::id()));
             if let Err(e) = std::fs::rename(b, &aside) {
                 let _ = std::fs::remove_file(&staging);
                 return Err(format!("couldn't move {} aside: {e}", b.display()));
@@ -1053,6 +1121,7 @@ mod tests {
             staged_rpms: ["chatgpt".to_string()].into(),
             staged_versions: Some([("chatgpt".to_string(), v.to_string())].into()),
             repo_rpms: ["chatgpt".to_string()].into(),
+            ..Default::default()
         };
         // The next boot has the latest: restart.
         let mut rows = vec![row()];
@@ -1079,6 +1148,28 @@ mod tests {
     }
 
     #[test]
+    fn an_uninstalled_rpm_waits_for_a_restart() {
+        let apps = vec![App { name: "Warp".into(), installed_rpm: Some("warp-terminal".into()), ..Default::default() }];
+        let warp = || vec![Row::new("Warp", "rpm").versions("1.0-1", "1.0-1", false)];
+        let has = |layered: &[&str], removed: &[&str]| system::StagedState {
+            pending: !removed.is_empty(),
+            layered: layered.iter().map(|p| p.to_string()).collect(),
+            removed: removed.iter().map(|p| p.to_string()).collect(),
+            ..Default::default()
+        };
+        let mut rows = warp();
+        note_restart(&mut rows, &has(&["warp-terminal"], &[]), &apps);
+        assert_eq!((rows[0].status, &rows[0].remove), (Status::UpToDate, &Some(Removal::Rpm { package: "warp-terminal".into() })));
+        let mut rows = warp();
+        note_restart(&mut rows, &has(&[], &["warp-terminal"]), &apps);
+        assert!(rows[0].leaving() && rows[0].remove.is_none());
+        // Part of the system image: no way to uninstall it here.
+        let mut rows = warp();
+        note_restart(&mut rows, &has(&["gtk3-devel"], &[]), &apps);
+        assert!(!rows[0].leaving() && rows[0].remove.is_none());
+    }
+
+    #[test]
     fn headline_admits_failed_checks() {
         let p = Paint(false);
         let ok = report(&[row("A", Status::UpToDate)], false, &p);
@@ -1091,7 +1182,7 @@ mod tests {
 
     #[test]
     fn replaces_files_safely() {
-        let dir = std::env::temp_dir().join(format!("upcheck-replace-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("housekeeper-replace-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (new, target) = (dir.join("download"), dir.join("App-1.0.AppImage"));
         let machine = host_machine().unwrap_or(0).to_le_bytes();

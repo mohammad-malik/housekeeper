@@ -1,5 +1,5 @@
-//! sources.toml: the apps upcheck can't find an update source for by itself,
-//! plus a small state file that remembers versions upcheck installed or was told.
+//! sources.toml: the apps Housekeeper can't find an update source for by itself,
+//! plus a small state file that remembers versions Housekeeper installed or was told.
 
 use crate::appimage;
 use crate::model::{Row, Status};
@@ -49,7 +49,7 @@ pub struct App {
     pub version_in: Option<String>,
     // Where new versions come from.
     pub github: Option<String>,
-    /// Release file `upcheck get` downloads, matched by the end of its name, e.g. "x86_64.flatpak".
+    /// Release file `housekeeper get` downloads, matched by the end of its name, e.g. "x86_64.flatpak".
     pub asset: Option<String>,
     pub json_url: Option<String>,
     pub json_pointer: Option<String>,
@@ -80,15 +80,49 @@ pub struct App {
 }
 
 pub fn config_path() -> PathBuf {
-    xdg_dir("XDG_CONFIG_HOME", "~/.config").join("upcheck/sources.toml")
+    xdg_dir("XDG_CONFIG_HOME", "~/.config").join("housekeeper/sources.toml")
 }
 
 fn state_path() -> PathBuf {
-    xdg_dir("XDG_STATE_HOME", "~/.local/state").join("upcheck/installed.json")
+    xdg_dir("XDG_STATE_HOME", "~/.local/state").join("housekeeper/installed.json")
 }
 
 pub fn cache_dir() -> PathBuf {
-    xdg_dir("XDG_CACHE_HOME", "~/.cache").join("upcheck")
+    xdg_dir("XDG_CACHE_HOME", "~/.cache").join("housekeeper")
+}
+
+/// Housekeeper used to be called upcheck: take over its settings and history, once. The old
+/// files stay as they are, so the old version still works.
+pub fn adopt_old_files() {
+    for base in [xdg_dir("XDG_CONFIG_HOME", "~/.config"), xdg_dir("XDG_STATE_HOME", "~/.local/state")] {
+        if let Err(e) = adopt(&base.join("upcheck"), &base.join("housekeeper")) {
+            eprintln!("housekeeper: couldn't copy the settings of upcheck from {}: {e}", base.display());
+        }
+    }
+}
+
+/// Copy the files of `old` to `new`, whole or not at all; never over a folder that is there.
+fn adopt(old: &std::path::Path, new: &std::path::Path) -> std::io::Result<()> {
+    if new.exists() || !old.is_dir() {
+        return Ok(());
+    }
+    let half = new.with_extension(format!("new-{}", std::process::id()));
+    std::fs::create_dir_all(&half)?;
+    let copied = (|| {
+        for e in std::fs::read_dir(old)? {
+            let e = e?;
+            // `metadata` follows a link, as the copy does.
+            if std::fs::metadata(e.path())?.is_file() {
+                std::fs::copy(e.path(), half.join(e.file_name()))?;
+            }
+        }
+        std::fs::rename(&half, new)
+    })();
+    if copied.is_err() {
+        let _ = std::fs::remove_dir_all(&half);
+    }
+    // Another copy that started at the same moment got there first.
+    if new.exists() { Ok(()) } else { copied }
 }
 
 pub const DEFAULT_CONFIG: &str = include_str!("../sources.toml");
@@ -109,7 +143,7 @@ pub fn load() -> Result<Config, String> {
     Ok(cfg)
 }
 
-/// Apps upcheck knows by itself; see catalog.toml.
+/// Apps Housekeeper knows by itself; see catalog.toml.
 const CATALOG: &str = include_str!("../catalog.toml");
 
 /// Add the known apps that are on this machine and that the user's file doesn't already track.
@@ -131,7 +165,7 @@ pub fn read_text() -> Result<String, String> {
     }
 }
 
-/// Save a new sources.toml, only if upcheck can read it back. Written aside and renamed, so a
+/// Save a new sources.toml, only if Housekeeper can read it back. Written aside and renamed, so a
 /// crash never leaves half a file. A symlinked file (dotfiles) is updated where it really lives.
 pub fn save_text(text: &str) -> Result<(), String> {
     save_text_to(&config_path(), text)
@@ -160,7 +194,7 @@ fn save_text_to(link: &Path, text: &str) -> Result<(), String> {
 }
 
 fn edit_doc(text: &str) -> Result<toml_edit::DocumentMut, String> {
-    // A file upcheck can't read isn't edited: fix it by hand first.
+    // A file Housekeeper can't read isn't edited: fix it by hand first.
     parse(text)?;
     text.parse::<toml_edit::DocumentMut>().map_err(|e| e.to_string())
 }
@@ -286,11 +320,11 @@ pub(crate) fn parse(text: &str) -> Result<Config, String> {
             .iter()
             .all(|k| k.is_none())
         {
-            Some(format!("{n}: add an installed_* key so upcheck can find it"))
+            Some(format!("{n}: add an installed_* key so Housekeeper can find it"))
         } else if app.asset.as_deref().is_some_and(|a| a.to_lowercase().ends_with(".appimage")) && app.installed_appimage.is_none() {
-            Some(format!("{n}: an AppImage asset needs installed_appimage, the path `upcheck get` installs to"))
+            Some(format!("{n}: an AppImage asset needs installed_appimage, the path `housekeeper get` installs to"))
         } else if app.asset.as_deref().is_some_and(|a| a.to_lowercase().ends_with(".flatpak")) && app.installed_flatpak.is_none() {
-            Some(format!("{n}: a .flatpak asset needs installed_flatpak, so upcheck can find it after `upcheck get`"))
+            Some(format!("{n}: a .flatpak asset needs installed_flatpak, so Housekeeper can find it after `housekeeper get`"))
         } else if app.asset.as_deref().is_some_and(|a| a.trim().is_empty()) {
             Some(format!("{n}: asset is empty"))
         } else if app.installed_version.as_deref().is_some_and(|v| v.trim().is_empty()) {
@@ -310,7 +344,7 @@ pub(crate) fn parse(text: &str) -> Result<Config, String> {
     Ok(cfg)
 }
 
-/// A version upcheck remembers for an app.
+/// A version Housekeeper remembers for an app.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(untagged)]
 pub enum Recorded {
@@ -348,11 +382,11 @@ pub fn check_state_writable() -> Result<(), String> {
     let path = state_path();
     let dir = path.parent().ok_or("bad state path")?;
     // The record is written as a new file and renamed, so the folder itself must be writable.
-    crate::util::writable_dir(dir).map_err(|e| format!("can't save upcheck's versions: {e}"))
+    crate::util::writable_dir(dir).map_err(|e| format!("can't save Housekeeper's versions: {e}"))
 }
 
 /// Remember `version` for `name`, tied to `file` when given. Locked and written atomically,
-/// so two `upcheck get` runs at once can't lose each other's entries.
+/// so two `housekeeper get` runs at once can't lose each other's entries.
 pub fn save_state_version(name: &str, version: &str, file: Option<&Path>) -> Result<(), String> {
     let path = state_path();
     let dir = path.parent().ok_or("bad state path")?;
@@ -608,7 +642,7 @@ impl App {
         }
     }
 
-    /// The newest release with its files, for sources `upcheck get` can download from.
+    /// The newest release with its files, for sources `housekeeper get` can download from.
     pub fn release(&self) -> Result<upstream::Release, String> {
         match (&self.github, &self.gitea, &self.apt_repo, &self.apt_name) {
             (Some(repo), ..) => upstream::github(repo),
@@ -620,7 +654,7 @@ impl App {
 
     /// Version of a tracked AppImage, most trustworthy source first:
     /// 1. a version the AppImage states itself (.desktop, package.json);
-    /// 2. a version `upcheck get` / `mark` recorded for this exact file;
+    /// 2. a version `housekeeper get` / `mark` recorded for this exact file;
     /// 3. `version_in`, searched once the latest version is known;
     /// 4. the file name, then an older recorded version not tied to a file.
     /// If the AppImage can't be read at all, only (2) is trusted; otherwise it's a failed check.
@@ -641,7 +675,7 @@ impl App {
         });
         if let Some(e) = info.error {
             let error = format!(
-                "couldn't read {}: {e}. If the file is fine, record its version with `upcheck mark {} <version>`.",
+                "couldn't read {}: {e}. If the file is fine, record its version with `housekeeper mark {} <version>`.",
                 path.display(),
                 shell_word(&self.name)
             );
@@ -699,7 +733,7 @@ impl App {
             || ((self.github.is_some() || self.gitea.is_some()) && self.asset.as_ref().is_some_and(installable))
     }
 
-    /// The version upcheck would read for this app right now, without asking upstream
+    /// The version Housekeeper would read for this app right now, without asking upstream
     /// (`None` if it isn't installed or the version can't be read). Used by `mark`.
     pub fn detected_version(&self, state: &State) -> Option<Option<String>> {
         self.presence(state).map(|f| f.version)
@@ -804,6 +838,7 @@ impl App {
             Ok(l) => l,
             Err(e) => return failed(e, found.and_then(|f| f.version)),
         };
+        row.news = page.clone();
         let mut found = found;
         if let Some(f) = &mut found {
             if let (Some(file), Some(inner)) = (&f.search, &self.version_in) {
@@ -812,7 +847,7 @@ impl App {
                     // Not the latest. A version from the file name or an old record is still worth
                     // comparing (it may be newer than upstream); one equal to the latest is contradicted.
                     // Next best: a version inside the file shaped like the latest one.
-                    // Without either, upcheck only knows the build differs, not whether it's older.
+                    // Without either, Housekeeper only knows the build differs, not whether it's older.
                     Ok((false, inside)) => {
                         let differs = |v: &String| !self.same_version(v, &latest);
                         let v = f.version.take().filter(differs).or_else(|| inside.filter(differs));
@@ -822,7 +857,7 @@ impl App {
                 }
             }
         }
-        let get_cmd = format!("upcheck get {}", shell_word(&self.name));
+        let get_cmd = format!("housekeeper get {}", shell_word(&self.name));
         row = match found {
             None => {
                 row.status = Status::NotInstalled;
@@ -834,7 +869,7 @@ impl App {
             Some(Found { version: None, .. }) => {
                 row.status = Status::Unknown;
                 row.latest = Some(crate::util::shown(&latest, self.exact));
-                let mark = format!("`upcheck mark {} <version>`", shell_word(&self.name));
+                let mark = format!("`housekeeper mark {} <version>`", shell_word(&self.name));
                 row.note = Some(if self.can_get() {
                     format!("installed version unknown. Run `{get_cmd}` once, or {mark}.")
                 } else {
@@ -907,7 +942,7 @@ mod tests {
     fn catalog_apps_give_way_to_the_users_own() {
         let known = parse(CATALOG).unwrap().app;
         assert!(known.iter().all(App::has_source));
-        let dir = std::env::temp_dir().join(format!("upcheck-catalog-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("housekeeper-catalog-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("v/tool-1.2.3/bin")).unwrap();
         std::fs::write(dir.join("v/tool-1.2.3/bin/tool"), "").unwrap();
         let link = dir.join("tool");
@@ -978,7 +1013,7 @@ mod tests {
 
     #[test]
     fn damaged_state_is_an_error() {
-        let dir = std::env::temp_dir().join(format!("upcheck-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("housekeeper-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("installed.json");
         std::fs::write(&p, "{not json").unwrap();
@@ -991,7 +1026,7 @@ mod tests {
 
     #[test]
     fn file_tied_versions_expire_when_the_file_changes() {
-        let dir = std::env::temp_dir().join(format!("upcheck-fp-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("housekeeper-fp-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("DemoApp-0.2.50-linux-x64.AppImage");
         std::fs::write(&f, b"new build").unwrap();
@@ -1080,7 +1115,7 @@ mod tests {
 
     #[test]
     fn saves_through_symlinks_and_refuses_bad_files() {
-        let dir = std::env::temp_dir().join(format!("upcheck-save-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("housekeeper-save-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("dotfiles")).unwrap();
         let real = dir.join("dotfiles/sources.toml");
@@ -1092,7 +1127,7 @@ mod tests {
         assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link stays a link");
         assert_eq!(std::fs::read_to_string(&real).unwrap(), text);
         assert!(save_text_to(&link, "ignore = 3\n").is_err());
-        assert_eq!(std::fs::read_to_string(&real).unwrap(), text, "a file upcheck can't read is never saved");
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), text, "a file Housekeeper can't read is never saved");
         assert_eq!(std::fs::read_dir(dir.join("dotfiles")).unwrap().count(), 1, "no temp files left");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1155,7 +1190,7 @@ mod tests {
         assert_eq!(found(fp("Fast", "org.x.Fast")), Some(("flatpak file", Some("1.2".into()))));
         assert_eq!(found(fp("NoVer", "org.x.NoVer")), Some(("flatpak file", Some("3.0".into()))));
         // Not in the list: not installed, and the next installed_* key is tried.
-        let next = App { installed_version: None, installed_file: Some("/nonexistent/upcheck-v".into()), ..fp("Gone", "org.x.Gone") };
+        let next = App { installed_version: None, installed_file: Some("/nonexistent/housekeeper-v".into()), ..fp("Gone", "org.x.Gone") };
         assert!(found(next).is_none());
         let rpm = |repo: Option<&str>| App { name: "Warp".into(), installed_rpm: Some("warp".into()), rpm_repo: repo.map(Into::into), rpm_name: Some("warp".into()), ..Default::default() };
         assert_eq!(found(rpm(None)), Some(("rpm", Some("1.0".into()))));
@@ -1166,6 +1201,24 @@ mod tests {
         let app = App { name: "A".into(), installed_version: Some("1.0".into()), ..Default::default() };
         let (a, b) = (app.check_with_env(&state, &env), app.check(&state));
         assert_eq!((a.status, a.installed, a.note), (b.status, b.installed, b.note));
+    }
+
+    #[test]
+    fn takes_over_the_old_settings_once() {
+        let base = std::env::temp_dir().join(format!("housekeeper-adopt-{}", std::process::id()));
+        let (old, new) = (base.join("upcheck"), base.join("housekeeper"));
+        adopt(&old, &new).unwrap();
+        assert!(!new.exists(), "nothing to take over");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("sources.toml"), "mine").unwrap();
+        adopt(&old, &new).unwrap();
+        let read = |d: &std::path::Path| std::fs::read_to_string(d.join("sources.toml")).unwrap();
+        assert_eq!((read(&old), read(&new)), ("mine".into(), "mine".into()));
+        std::fs::write(new.join("sources.toml"), "changed").unwrap();
+        adopt(&old, &new).unwrap();
+        assert_eq!(read(&new), "changed", "never twice");
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 2, "no half copy left");
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

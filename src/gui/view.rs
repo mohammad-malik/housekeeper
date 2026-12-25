@@ -6,6 +6,8 @@ use super::*;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -27,28 +29,49 @@ pub(super) struct Layout {
     pub wide: bool,
     /// Tabs on top instead of a sidebar.
     pub narrow: bool,
-    /// Details sit beside the page rather than over it.
+    /// Details sit beside the page. Without room for both, they take the page's place.
     pub beside: bool,
-    /// The page's own width, and its side padding.
+    /// The home page has room for two columns.
+    pub two: bool,
+    /// The page's own width, with the details beside it, and its side padding.
     pub main: f32,
+    /// The same with the details all the way in, from when they start to come in until they are gone:
+    /// what sits above the list is laid out for this, so it doesn't change height on the way.
+    pub least: f32,
+    pub full: f32,
     pub pad: f32,
 }
 
 /// Width of the details panel.
 const DETAILS: f32 = 340.;
+/// The widest a page's content gets, so a row's button stays near its name.
+const WIDEST: f32 = 1300.;
 
 impl Layout {
-    fn new(window: f32, details: bool) -> Layout {
+    /// `details` is how much of the details panel is in view, from 0 to 1.
+    fn new(window: f32, details: f32) -> Layout {
         let (wide, narrow) = (window >= 1000., window < 760.);
-        let beside = window >= 1500.;
         let nav = if wide { 232. } else if narrow { 0. } else { 60. };
-        Layout {
-            wide,
-            narrow,
-            beside,
-            main: window - nav - if details && beside { DETAILS } else { 0. },
-            pad: if wide { 32. } else if narrow { 16. } else { 18. },
-        }
+        let beside = !narrow && window - nav - DETAILS >= 460.;
+        let main = window - nav - if beside { DETAILS * details } else { 0. };
+        // The page's edge stays put when the details open, and two columns stay two while they fit.
+        let full = window - nav;
+        let least = if full >= 760. && main >= 560. { 32. } else if narrow { 16. } else { 18. };
+        let pad = f32::max(least, (main - WIDEST) / 2.);
+        let two = full - 2. * least >= 780. && main - 2. * pad >= 620.;
+        let least = if beside && details > 0. { full - DETAILS } else { full };
+        Layout { wide, narrow, beside, two, main, least, full, pad }
+    }
+}
+
+/// A page's name in the sidebar.
+fn nav_label(page: Page) -> &'static str {
+    match page {
+        Page::Updates => "Updates",
+        Page::All => "All apps",
+        Page::Category(i) => crate::category::ALL[i],
+        Page::Activity => "Activity",
+        Page::Manage => "Manage apps",
     }
 }
 
@@ -119,29 +142,54 @@ impl Render for Gui {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A focused control that went away (a closed form, a finished button) leaves nothing
         // focused, and the shortcuts with it: follow_focus hands focus back to the window.
+        self.apply_zoom(window, cx);
         self.follow_focus(window, cx);
-        self.reveal_row(window);
+        self.reveal_row(window, cx);
+        self.glide_on(window, cx);
+        self.keep_log_place(window);
         self.today = today();
         // An app that left the list takes its details with it.
         if !self.rows.is_empty() && self.sel.as_ref().is_some_and(|n| !self.rows.iter().any(|r| r.name == *n)) {
             self.sel = None;
         }
         let c = Colors::of(cx);
-        let lay = Layout::new(window.viewport_size().width / px(1.), self.sel.is_some());
         let table = self.is_table(cx);
+        let slide = || Transition::new(motion::MOVE);
+        let shown = |on: bool| if on { 1. } else { 0. };
+        let panel_in = self.details_in.sample(shown(self.sel.is_some()), slide(), window, cx).value;
+        let toast_in = self.toast_in.sample(shown(self.toast.is_some()), slide(), window, cx).value;
+        let question_in = self.question_in.sample(shown(self.question.is_some()), slide(), window, cx).value;
+        let width = window.viewport_size().width / px(1.);
+        let lay = Layout::new(width, panel_in);
+        self.hold_row(lay.beside && panel_in != shown(self.sel.is_some()), window);
+        if self.sel.is_some() {
+            self.last_sel.clone_from(&self.sel);
+        }
+        // Details that take the page's place come and go like a page.
+        let over = self.sel.is_some() && !lay.beside;
+        if over != self.details_over {
+            self.details_over = over;
+            self.turn.get_or_insert(cx.background_executor().now());
+            self.turn_from = self.view;
+        }
+        self.turned = motion::step(&mut self.turn, window, cx);
+        let turned = self.turned;
+        // Rows slide only when the list itself changed.
+        let first = self.checking && self.checked_at.is_none();
+        self.places.borrow_mut().begin(format!("{:?} {} {turned} {first} {} {}", self.view, self.query(cx), lay.main, ZOOM.get()));
         let log = self.log_shown(cx);
         let header = self.header(lay, cx).into_any_element();
         let scroll = if log { self.log_scroll.clone() } else { self.scroll.clone() };
         let area = div().id(if log { "log" } else { "body" }).size_full().overflow_y_scroll().track_scroll(&scroll).pb_6();
         let area = if table {
-            area.child(self.table(lay, cx))
+            area.child(self.table(lay, window, cx))
         } else {
             let area = area.px(px(lay.pad));
             match self.view {
                 // The log's entries are the scroll area's own children, so it can jump to one.
                 Page::Activity => area.children(self.activity(cx)),
-                Page::Manage => area.child(self.manage_body(cx)),
-                _ => area.child(self.board(lay, cx)),
+                Page::Manage => area.child(self.manage_body(lay, cx)),
+                _ => area.child(self.board(lay, window, cx)),
             }
         };
         let main = v_flex()
@@ -150,12 +198,33 @@ impl Render for Gui {
             .min_h_0()
             .h_full()
             .child(div().px(px(lay.pad)).pt(px(if lay.narrow { 14. } else { 22. })).pb_4().child(header))
-            .when(table, |d| d.child(self.table_head(lay, cx)))
-            .child(div().relative().flex_1().min_h_0().child(area).vertical_scrollbar(&scroll))
-            .when(table, |d| d.child(key_bar(lay, cx)));
-        let details = self.details(lay, cx);
+            .child(
+                // A new page comes up into view under its title.
+                v_flex()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .when(turned < 1., |d| d.opacity(turned).top(px(8. * (1. - turned))))
+                    .when(table, |d| d.child(self.table_head(lay, cx)))
+                    .child(div().relative().flex_1().min_h_0().child(area).vertical_scrollbar(&scroll)),
+            );
+        let details = if lay.beside { self.last_sel.clone().filter(|_| panel_in > 0.) } else { self.sel.clone() };
+        let details = details.and_then(|name| self.details(&name, lay, cx)).map(|d| {
+            if lay.beside && panel_in < 1. {
+                // The page makes room while the panel slides in from the edge.
+                div().flex_none().h_full().w(px(DETAILS * panel_in)).overflow_hidden().child(d).into_any_element()
+            } else if turned < 1. && !lay.beside {
+                v_flex().relative().flex_1().min_w_0().min_h_0().opacity(turned).top(px(8. * (1. - turned))).child(d).into_any_element()
+            } else {
+                d
+            }
+        });
+        // With no room beside the page, the details take its place; the page keeps its scroll position.
+        let list = details.is_none() || lay.beside;
+        let page = h_flex().flex_1().min_h_0().w_full().items_stretch().when(list, |d| d.child(main)).children(details);
+        let page = v_flex().flex_1().min_w_0().min_h_0().h_full().child(page).child(self.key_bar(lay, table, list, cx));
         let frame = div()
-            .id("upcheck")
+            .id("housekeeper")
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::on_check_again))
@@ -166,6 +235,9 @@ impl Render for Gui {
             .on_action(cx.listener(Self::on_page_down))
             .on_action(cx.listener(Self::on_top))
             .on_action(cx.listener(Self::on_bottom))
+            .on_action(cx.listener(Self::on_zoom_in))
+            .on_action(cx.listener(Self::on_zoom_out))
+            .on_action(cx.listener(Self::on_zoom_reset))
             .on_key_down(cx.listener(Self::on_key))
             .relative()
             .flex()
@@ -174,7 +246,7 @@ impl Render for Gui {
             .text_color(c.text)
             .text_sm();
         let frame = if lay.narrow { frame.flex_col().child(self.tabs(cx)) } else { frame.child(self.sidebar(lay, cx)) };
-        frame.child(main).children(details).children(self.toast_view(cx)).when(self.confirm_restart, |d| d.child(self.restart_question(cx)))
+        frame.child(page).children(self.toast_view(toast_in, cx)).when(question_in > 0., |d| d.child(self.question_view(lay, question_in, self.later_focus.is_focused(window), cx)))
     }
 }
 
@@ -182,12 +254,34 @@ impl Gui {
     // ── Sidebar ───────────────────────────────────────────────────────────────
 
     /// Updates still to come, in one category or in all.
-    fn pending(&self, category: Option<usize>) -> usize {
+    pub(super) fn pending(&self, category: Option<usize>) -> usize {
         self.rows.iter().filter(|r| category.is_none_or(|c| self.category(r) == c) && self.stage(r).pending()).count()
     }
 
-    fn failures(&self) -> usize {
+    pub(super) fn failures(&self) -> usize {
         self.jobs.values().filter(|j| matches!(j, Job::Failed { .. })).count()
+    }
+
+    /// The light behind the chosen line, on its way there from the last one.
+    fn nav_light(&self, cx: &App) -> Option<Div> {
+        let all = self.nav_bounds.borrow();
+        let (from, to, top) = (all.get(nav_label(self.turn_from))?, all.get(nav_label(self.view))?, all.get("")?);
+        let mid = |a: Pixels, b: Pixels| a + (b - a) * self.turned;
+        (self.turned < 1. && from != to).then(|| {
+            div()
+                .absolute()
+                .left(mid(from.left(), to.left()) - top.left())
+                .top(mid(from.top(), to.top()) - top.top())
+                .w(mid(from.size.width, to.size.width))
+                .h(to.size.height)
+                .rounded_lg()
+                .bg(Colors::of(cx).hi)
+        })
+    }
+
+    /// Marks the corner `nav_light` counts from.
+    fn nav_corner(&self) -> Div {
+        div().absolute().top_0().left_0().size(px(1.)).child(track_bounds(&self.nav_bounds, String::new()))
     }
 
     /// One line of the sidebar, or one tab. `label` shows only when there is room for it.
@@ -199,8 +293,9 @@ impl Gui {
             Page::Activity => (self.failures(), c.bad, "failure"),
             _ => (0, c.blue, ""),
         };
-        let on = self.view == page && self.query(cx).is_empty();
-        let progress = if page == Page::Updates { self.progress() } else { None };
+        let on = self.view == page && (page == Page::Manage || self.query(cx).is_empty());
+        let working = page == Page::Updates && self.busy();
+        let sliding = self.nav_light(cx).is_some();
         let name = if n > 0 { format!("{label}, {}", plural(n, what)) } else { label.to_string() };
         h_flex()
             .id(SharedString::from(format!("nav-{label}")))
@@ -212,26 +307,26 @@ impl Gui {
             .flex_none()
             .h(px(34.))
             .gap(px(if show_label && icon.is_none() { 7. } else { 10. }))
-            .px(px(if show_label { 10. } else { 6. }))
-            .when(!show_label, |d| d.justify_center().min_w(px(36.)))
+            .px(px(if show_label { 10. } else { 9. }))
+            // Icons keep one line, with or without a number.
+            .when(!show_label, |d| d.gap(px(5.)).min_w(px(36.)))
             .rounded_lg()
             .border_1()
             .border_color(gpui_kit::transparent_black())
             .cursor_pointer()
             .text_color(if on { c.text } else { c.quiet })
-            .when(on, |d| d.bg(c.hi))
+            .child(track_bounds(&self.nav_bounds, label.to_string()).top_0().left_0())
+            .when(on && !sliding, |d| d.bg(c.hi))
             .when(!on, |d| d.hover(|s| s.bg(c.card).text_color(c.text)))
             .focus_visible(|s| s.border_color(c.blue))
             .when(!show_label, |d| d.tooltip(tip(label)))
             .on_click(cx.listener(move |this, _, window, cx| this.set_page(page, window, cx)))
-            .when_some(icon, |d, i| d.child(lucide(i).size(px(16.)).flex_shrink_0()))
+            .when_some(icon, |d, i| {
+                let still = || lucide(i).size(px(16.)).flex_shrink_0().into_any_element();
+                d.child(if working { div().size(px(16.)).flex_none().child(Spinner::new().small().color(c.blue)).into_any_element() } else { still() })
+            })
             .when(show_label, |d| d.child(div().whitespace_nowrap().when(icon.is_some(), |d| d.flex_1()).child(label)))
             .when(n > 0, |d| d.child(div().text_xs().font_semibold().text_color(color).child(n.to_string())))
-            .when_some(progress, |d, f| {
-                d.child(
-                    div().absolute().left(px(8.)).right(px(8.)).bottom(px(1.)).h(px(2.)).rounded_full().bg(c.line2).child(div().h_full().rounded_full().bg(c.blue).w(relative(f.max(0.04)))),
-                )
-            })
             .test_support()
             .into_any_element()
     }
@@ -247,10 +342,13 @@ impl Gui {
             .px(px(if wide { 10. } else { 7. }))
             .py_3()
             .gap_0p5()
+            .relative()
             .overflow_y_scroll()
             .border_r_1()
             .border_color(c.line)
-            .bg(c.side);
+            .bg(c.side)
+            .child(self.nav_corner())
+            .children(self.nav_light(cx));
         if wide {
             nav = nav.child(div().pb_2().child(self.search_box(cx)));
         }
@@ -291,9 +389,12 @@ impl Gui {
             .gap_1()
             .px_3()
             .py_2()
+            .relative()
             .border_b_1()
             .border_color(c.line)
             .bg(c.side)
+            .child(self.nav_corner())
+            .children(self.nav_light(cx))
             .child(self.nav_item(Page::Updates, None, "Updates", true, cx))
             .child(self.nav_item(Page::All, None, "All apps", true, cx))
             .child(categories)
@@ -311,12 +412,12 @@ impl Gui {
 
     fn header(&self, lay: Layout, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let c = Colors::of(cx);
-        let (table, query) = (self.is_table(cx), self.query(cx));
+        let table = self.is_table(cx);
+        let query = if self.view == Page::Manage { String::new() } else { self.query(cx) };
         let shown = self.shown(cx);
         // Counts are for the page, whatever status button is pressed.
         let pool = if table { self.pool(cx) } else { shown.clone() };
         let pending = pool.iter().filter(|(_, s)| s.pending()).count();
-        let ready = pool.iter().filter(|(_, s)| *s == Stage::Ready).count();
         let (busy, checking) = (self.busy(), self.checking);
         // Rows streaming in during the very first check are still part of it.
         let first_check = checking && self.error.is_none() && (self.rows.is_empty() || self.checked_at.is_none());
@@ -325,16 +426,9 @@ impl Gui {
         let title = if !query.is_empty() {
             "Search"
         } else {
-            match self.view {
-                Page::Updates => "Updates",
-                Page::All => "All apps",
-                Page::Category(i) => crate::category::ALL[i],
-                Page::Activity => "Activity",
-                Page::Manage => "Manage apps",
-            }
+            nav_label(self.view)
         };
         let app_page = table || self.view == Page::Updates;
-        let (done, all) = self.batch;
         let when = if first_check {
             "checking for updates…".to_string()
         } else if verifying {
@@ -345,24 +439,50 @@ impl Gui {
             self.checked_at.as_ref().map(|t| format!("checked at {t}")).unwrap_or_else(|| "nothing was checked".into())
         };
         let updates = if pending == 0 { "no updates".to_string() } else { plural(pending, "update") };
+        // An app that isn't installed is listed, but isn't one of yours yet.
+        let apps = plural(pool.iter().filter(|(_, s)| *s != Stage::Missing).count(), "app");
+        let restart = pool.iter().filter(|(_, s)| *s == Stage::Restart).count();
+        let running = self.jobs.iter().filter(|(n, j)| **j == Job::Running && !self.removing.contains(*n)).count();
+        let leaving = self.jobs.iter().filter(|(n, j)| **j == Job::Running && self.removing.contains(*n)).count();
+        let running = match (running, leaving) {
+            (n, 0) => format!("{n} updating"),
+            (0, n) => format!("{n} uninstalling"),
+            (a, b) => format!("{a} updating, {b} uninstalling"),
+        };
+        let queued = self.jobs.values().filter(|j| **j == Job::Queued).count();
+        let queued = if queued > 0 { format!(", {queued} queued") } else { String::new() };
+        // With the failed ones these add up to what is left. A restart has a heading of its own.
+        let idle = pool.iter().filter(|(r, s)| *s == Stage::Ready && !self.jobs.contains_key(&r.name)).count();
+        let idle = if idle > 0 { format!(", {idle} not started") } else { String::new() };
+        let restart = match restart {
+            0 => String::new(),
+            1 => ", 1 needs a restart".into(),
+            n => format!(", {n} need a restart"),
+        };
         let sub = if !app_page {
-            if self.view == Page::Manage { "Untick an app to stop checking it" } else { "What upcheck did since it was opened" }.to_string()
+            if self.view == Page::Manage { "Untick an app to stop checking it" } else { "What Housekeeper did in the last 30 days" }.to_string()
         } else if first_check && pool.is_empty() {
             capital(&when)
         } else if !query.is_empty() {
             format!("{} matching “{}”", plural(pool.len(), "app"), self.search.read(cx).value().trim())
+        } else if table && busy {
+            format!("{running}{queued}{idle}")
         } else if table {
-            format!("{}, {updates} · {when}", plural(pool.len(), "app"))
-        } else if busy && all > 0 {
-            format!("{}, installing {} of {all} · {when}", capital(&updates), (done + 1).min(all))
-        } else if ready > 0 {
-            format!("{}, {ready} ready to install · {when}", capital(&updates))
+            format!("{apps}, {updates} · {when}")
+        } else if busy {
+            // Each number is a row on the page with that word on it.
+            format!("{running}{queued}{idle}")
+        } else if restart.is_empty() {
+            // The page itself says how many updates there are, or that there are none.
+            capital(&when)
+        } else if pending == 0 {
+            format!("Nothing to install{restart} · {when}")
         } else {
-            format!("{} · {when}", capital(&updates))
+            format!("{} · {when}", restart.trim_start_matches(", "))
         };
         // Failures come first, in red, so a long line can't push them out of view.
         let failed = self.failures();
-        let failed = (app_page && failed > 0).then(|| format!("{} failed", plural(failed, "update")));
+        let failed = (app_page && failed > 0).then(|| format!("{failed} failed"));
 
         let titles = v_flex()
             .flex_1()
@@ -390,7 +510,7 @@ impl Gui {
                 Button::new("check-again")
                     .outline()
                     .icon(IconName::RefreshCw)
-                    .when(!lay.narrow, |b| b.label(if checking { "Checking…" } else { "Check again" }))
+                    .when(lay.least >= 560., |b| b.label(if checking { "Checking…" } else { "Check again" }))
                     .loading(checking)
                     .disabled(busy)
                     .tooltip(tip)
@@ -398,27 +518,39 @@ impl Gui {
                     .on_click(cx.listener(|this, _, _, cx| this.check_again(cx))),
             );
         }
-        // A broken config makes every `upcheck get` fail, so offer no update button over its stale rows.
+        // A broken config makes every `housekeeper get` fail, so offer no update button over its stale rows.
         let work = self.background(&shown);
+        let details_main = self.rows.iter().any(|r| Some(&r.name) == self.sel.as_ref() && matches!(self.stage(r), Stage::Ready | Stage::Yourself | Stage::Missing));
         if app_page && !work.is_empty() && self.error.is_none() {
             let n = work.len();
             let password = if work.iter().any(|t| t.admin) { " Asks for your password once." } else { "" };
             let hover = if checking {
                 "Available when the check finishes.".to_string()
             } else {
-                format!("Runs {} here, side by side where possible.{password}", plural(n, "update"))
+                format!("Runs {} here, side by side where possible (A).{password}", plural(n, "update"))
             };
             let label = if busy { format!("Update {n} more") } else if n == 1 { "Update 1 app".into() } else { format!("Update all {n}") };
             actions = actions.child(
+                // With rows ticked, or details that have a button of their own, that is the main one.
                 Button::new("update-all")
-                    .primary()
+                    .map(|b| if details_main || (table && !self.picks.is_empty()) { b.outline() } else { b.primary() })
                     .label(label)
                     .disabled(checking)
                     .tooltip(hover)
-                    .on_click(cx.listener(move |this, _, window, cx| this.start_jobs(work.clone(), window, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.update_all(window, cx))),
             );
         }
         if !app_page && self.view == Page::Manage {
+            if self.form.is_none() {
+                actions = actions.child(
+                    Button::new("add-app")
+                        .outline()
+                        .icon(IconName::Plus)
+                        .label("Add app")
+                        .tooltip("Track an app Housekeeper can't find by itself: an AppImage, Flatpak or RPM with a GitHub or JSON update source")
+                        .on_click(cx.listener(|this, _, window, cx| this.open_form(window, cx))),
+                );
+            }
             actions = actions.child(
                 Button::new("edit-raw")
                     .outline()
@@ -437,21 +569,23 @@ impl Gui {
 
     // ── A row's button ────────────────────────────────────────────────────────
 
-    /// The button (or state) at the end of a row. `quiet` is for the table, where only updates
-    /// get an outline; `id` keeps the details panel's copy apart from the row's.
-    pub(super) fn row_button(&self, row: &Row, stage: Stage, quiet: bool, id: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The button (or state) at the end of a row. `id` keeps the
+    /// details panel's copy apart from the row's.
+    pub(super) fn row_button(&self, row: &Row, stage: Stage, id: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
         let name = row.name.clone();
         let b = |label: &str| Button::new(SharedString::from(format!("{id}-{name}"))).when(id != "detail", |b| b.small()).label(label.to_string());
-        let soft = |b: Button| if quiet { b.ghost() } else { b.outline() };
+        let leaving = self.removing.contains(&row.name);
         match stage {
-            Stage::Ready | Stage::Missing => {}
-            Stage::Running if self.jobs.get(&row.name) == Some(&Job::Queued) => {
+            _ if leaving && self.jobs.get(&row.name) != Some(&Job::Queued) => return None,
+            Stage::Ready | Stage::Yourself | Stage::Missing if !leaving => {}
+            _ if self.jobs.get(&row.name) == Some(&Job::Queued) => {
                 let n = name.clone();
                 return Some(b("Cancel").outline().accessibility_label(format!("Cancel {name}")).on_click(cx.listener(move |this, _, _, cx| this.cancel_job(&n, cx))).into_any_element());
             }
             Stage::Restart => {
                 return Some(
-                    soft(b("Restart"))
+                    b("Restart computer")
+                        .outline()
                         .disabled(self.busy())
                         .tooltip(if self.busy() { "Available when the updates finish." } else { "Asks first" })
                         .accessibility_label(format!("Restart to finish {name}"))
@@ -459,10 +593,26 @@ impl Gui {
                         .into_any_element(),
                 );
             }
-            Stage::Manual | Stage::Broken | Stage::Waiting | Stage::Choice => {
+            Stage::Broken => {
+                let n = name.clone();
+                return Some(
+                    b("Check again")
+                        .outline()
+                        .disabled(self.checking || self.busy())
+                        .accessibility_label(format!("Check {name} again"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            // The button may go away with the failure; keep the keys working.
+                            window.focus(&this.focus, cx);
+                            this.check_one(&n, cx);
+                        }))
+                        .into_any_element(),
+                );
+            }
+            Stage::Manual | Stage::Waiting | Stage::Choice => {
                 if let Some(url) = link_in(row).filter(|_| stage == Stage::Manual) {
                     return Some(
-                        soft(b("Open website"))
+                        b("Open website")
+                            .outline()
                             .tooltip(url.clone())
                             .accessibility_label(format!("Open the website for {name}"))
                             .on_click(cx.listener(move |this, _, _, _| this.open_link(&url)))
@@ -471,7 +621,8 @@ impl Gui {
                 }
                 let n = name.clone();
                 return Some(
-                    soft(b(if stage == Stage::Choice { "Review" } else { "Details" }))
+                    b(if stage == Stage::Choice { "Review" } else { "Details" })
+                        .outline()
                         .accessibility_label(format!("Details of {name}"))
                         .on_click(cx.listener(move |this, _, _, cx| this.select(&n, cx)))
                         .into_any_element(),
@@ -479,8 +630,8 @@ impl Gui {
             }
             _ => return None,
         }
-        // A broken config makes these rows stale and every `upcheck get` fail.
-        if self.error.is_some() || self.jobs.get(&row.name) == Some(&Job::Launched) {
+        // A broken config makes these rows stale and every `housekeeper get` fail.
+        if self.error.is_some() {
             return None;
         }
         let act = row.action();
@@ -499,7 +650,8 @@ impl Gui {
             _ => String::new(),
         };
         let fix = row.fix.clone().unwrap_or_default();
-        let b = b(label).outline();
+        // The main thing to do while details are open; elsewhere that is "Update all".
+        let b = if id == "detail" { b(label).primary() } else { b(label).outline() };
         let b = match act {
             Action::Run(_) | Action::Admin(_) => {
                 let how = if matches!(act, Action::Admin(_)) {
@@ -535,20 +687,23 @@ impl Gui {
         match (self.jobs.get(&row.name), stage) {
             (Some(Job::Queued), _) => (icon(lucide(Lucide::Clock), c.quiet), "Queued".into(), c.quiet),
             (Some(Job::Running), _) => {
-                let word = if row.status == Status::NotInstalled { "Installing…" } else { "Updating…" };
-                (Some(Spinner::new().small().color(c.blue).into_any_element()), word.into(), c.blue)
+                let word = if self.removing.contains(&row.name) { "Uninstalling…" } else if row.status == Status::NotInstalled { "Installing…" } else { "Updating…" };
+                (Some(Spinner::new().small().color(c.blue).into_any_element()), word.into(), c.quiet)
             }
-            (Some(Job::Failed { reason, .. }), Stage::Ready | Stage::Missing) => {
+            (Some(Job::Failed { reason, .. }), Stage::Ready | Stage::Yourself | Stage::Missing) => {
                 let what = if row.status == Status::NotInstalled { "Install failed" } else { "Update failed" };
                 (icon(Icon::new(IconName::CircleX), c.bad), format!("{what}: {reason}"), c.bad)
             }
-            (Some(Job::Launched), Stage::Ready | Stage::Missing) => (icon(Icon::new(IconName::SquareTerminal), c.quiet), "Finish in the terminal, then check again".into(), c.quiet),
+            (Some(Job::Launched), Stage::Yourself | Stage::Missing) => (icon(Icon::new(IconName::SquareTerminal), c.quiet), "Finish in the terminal".into(), c.quiet),
             _ => {
-                let word = next_step(stage).to_string();
+                let itself = stage == Stage::Manual && row.kind.contains("may self-update");
+                let word = if itself { "Updates itself".into() } else { held_word(row, stage).unwrap_or_else(|| next_step(stage).to_string()) };
                 match stage {
+                    Stage::Manual if itself => (icon(Icon::new(IconName::RefreshCw), c.quiet), word, c.quiet),
                     Stage::Ready => (icon(lucide(Lucide::Download), c.blue), word, c.text),
                     Stage::Restart => (icon(lucide(Lucide::Power), c.text), word, c.text),
                     Stage::Choice => (icon(Icon::new(IconName::TriangleAlert), c.amber), word, c.amber),
+                    Stage::Yourself => (icon(lucide(Lucide::Hand), c.quiet), word, c.quiet),
                     Stage::Waiting => (icon(lucide(Lucide::Clock), c.quiet), word, c.quiet),
                     Stage::Manual => (icon(lucide(Lucide::Eye), c.quiet), word, c.quiet),
                     Stage::Broken => (icon(Icon::new(IconName::CircleAlert), c.bad), word, c.bad),
@@ -563,6 +718,37 @@ impl Gui {
         if self.demo.is_none() {
             let _ = Command::new("xdg-open").arg(url).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
         }
+    }
+
+    /// The newest line a running update printed: it shows a long one is still moving.
+    pub(super) fn live_text(&self, name: &str, cx: &App) -> Option<Div> {
+        let line = self.live.get(name)?;
+        Some(div().w_full().truncate().font_family(cx.theme().mono_font_family.clone()).text_xs().text_color(Colors::of(cx).quiet).child(line.clone()))
+    }
+
+    /// The same in the details' narrow box: a long line loses its start, as progress is at its end.
+    fn live_box(&self, row: &Row, cx: &mut Context<Self>) -> Option<Div> {
+        let line = self.live.get(&row.name)?;
+        let stop = can_stop(&row.action(), Some(line));
+        let most = if stop { 33 } else { 40 };
+        let n = line.chars().count();
+        let line = if n > most {
+            let end: String = line.chars().skip(n + 2 - most).collect();
+            // From the start of a word, where there is one.
+            format!("… {}", end.split_once(' ').map_or(end.as_str(), |(_, rest)| rest))
+        } else {
+            line.clone()
+        };
+        let c = Colors::of(cx);
+        let text = div().flex_1().min_w_0().truncate().font_family(cx.theme().mono_font_family.clone()).text_size(px(11.)).text_color(c.quiet).child(line);
+        let name = row.name.clone();
+        let button = stop.then(|| {
+            Button::new("stop-update").link().xsmall().label("Stop").tooltip("Nothing has been changed yet").accessibility_label(format!("Stop updating {name}")).on_click(cx.listener(move |this, _, window, cx| {
+                window.focus(&this.focus, cx);
+                this.stop_job(&name, cx);
+            }))
+        });
+        Some(h_flex().h(px(32.)).px_3().gap_2().rounded_lg().border_1().border_color(c.line).child(text).children(button))
     }
 
     /// "Show log" for an app whose update failed.
@@ -581,12 +767,13 @@ impl Gui {
 
     // ── Details ───────────────────────────────────────────────────────────────
 
-    fn details(&self, lay: Layout, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn details(&self, name: &str, lay: Layout, cx: &mut Context<Self>) -> Option<AnyElement> {
         let c = Colors::of(cx);
-        let row = self.rows.iter().find(|r| Some(&r.name) == self.sel.as_ref())?;
+        let row = self.rows.iter().find(|r| r.name == name)?;
         let (stage, name) = (self.stage(row), row.name.clone());
-        let (_, state, color) = self.state_of(row, stage, cx);
-        let update = row.status == Status::Update && stage != Stage::Done;
+        let (icon, state, color) = self.state_of(row, stage, cx);
+        let spinner = icon.filter(|_| self.jobs.get(&row.name) == Some(&Job::Running));
+        let update = row.status == Status::Update && stage != Stage::Done && !row.leaving();
         let line = |label: &'static str, value: AnyElement| {
             h_flex().justify_between().gap_3().px_3().py_2().min_h(px(38.)).text_size(px(13.)).child(div().flex_none().text_color(c.quiet).child(label)).child(value)
         };
@@ -626,74 +813,154 @@ impl Gui {
                 .when(!from.is_empty(), |d| d.child(side("Installed", div().w_full().font_medium().child(from).into_any_element())).child(Icon::new(IconName::ArrowRight).size(px(15.)).text_color(c.quiet)))
                 .child(side("New", to.into_any_element()))
         });
+        // A command to run by hand has a row of its own, with a button that copies it.
+        let by_hand = row.fix.as_deref().filter(|_| stage == Stage::Choice).and_then(quoted_command).map(String::from);
         // Fix text with no button is an instruction.
-        let words: Vec<String> = [row.note.clone(), row.fix.clone().filter(|_| update && row.action() == Action::None)].into_iter().flatten().collect();
+        let words: Vec<String> = [row.note.clone(), row.fix.clone().filter(|_| (update || row.leaving()) && by_hand.is_none() && row.action() == Action::None)].into_iter().flatten().collect();
+        let (risk, words) = if stage == Stage::Choice { (words, vec![]) } else { (vec![], words) };
         let skip = match stage {
             Stage::Skipped => Some(("Stop skipping this version", false)),
-            Stage::Ready | Stage::Waiting | Stage::Choice if row.latest.is_some() => Some(("Skip this version", true)),
+            Stage::Ready | Stage::Yourself | Stage::Waiting | Stage::Choice if row.latest.is_some() => Some(("Skip this version", true)),
             _ => None,
         };
-        let main = if matches!(stage, Stage::Waiting | Stage::Choice | Stage::Broken) || (stage == Stage::Manual && link_in(row).is_none()) {
+        let command = match row.action() {
+            Action::Run(cmd) | Action::Admin(cmd) | Action::Terminal(cmd) => Some(cmd),
+            _ => by_hand.clone(),
+        };
+        if let Some(cmd) = command.filter(|_| stage.newer()) {
+            // Without a trailing comment.
+            let cmd = cmd.split("  #").next().unwrap_or_default().trim().to_string();
+            let copy = Clipboard::new("copy-command").xsmall().tooltip("Copy the command").accessibility_label("Copy the command").value(cmd.clone());
+            // In full, on lines of its own when it is long: you should see what you are about to run.
+            let mono = cx.theme().mono_font_family.clone();
+            let long = cmd.chars().count() > 24;
+            let words = div().min_w_0().text_xs().font_family(mono).child(cmd);
+            let copy = div().flex_none().child(copy);
+            facts.push(if long {
+                v_flex().child(line("Command", copy.into_any_element())).child(words.px_3().pb_3().w_full().text_size(px(11.))).into_any_element()
+            } else {
+                line("Command", h_flex().min_w_0().gap_1().child(words).child(copy).into_any_element()).into_any_element()
+            });
+        }
+        let news = news_page(row).filter(|_| stage.newer()).map(|url| {
+            let tip = url.clone();
+            Button::new("whats-new").outline().icon(IconName::ExternalLink).label("What's new").tooltip(tip).on_click(cx.listener(move |this, _, _, _| this.open_link(&url)))
+        });
+        let back = cx.listener(|this, _: &ClickEvent, window, cx| {
+            this.close_details();
+            window.focus(&this.focus, cx);
+            cx.notify();
+        });
+        let close = Button::new("close-details").ghost().tooltip("Close (Esc)").accessibility_label("Close details").on_click(back);
+        // On a page of its own it is a way back, not a panel to close.
+        let (top, close) = if lay.beside { (None, Some(close.icon(IconName::Close))) } else { (Some(h_flex().ml(px(-12.)).child(close.icon(IconName::ArrowLeft).label("Back"))), None) };
+        let main = if (matches!(stage, Stage::Waiting | Stage::Choice) && !self.removing.contains(&row.name)) || (stage == Stage::Manual && link_in(row).is_none()) {
             None
         } else {
-            self.row_button(row, stage, false, "detail", cx)
+            self.row_button(row, stage, "detail", cx)
         };
+        let active = self.jobs.get(&row.name).is_some_and(Job::active);
+        let app = name.clone();
+        let uninstall = row.remove.is_some().then(|| {
+            Button::new("uninstall")
+                .outline()
+                .label("Uninstall…")
+                .disabled(self.checking || active)
+                .tooltip(if self.checking { "Available when the check finishes." } else { "Shows what goes, and asks first" })
+                .accessibility_label(format!("Uninstall {name}"))
+                .on_click(cx.listener(move |this, _, window, cx| this.ask_remove(&app, window, cx)))
+        });
+        // Said once, where the button would be.
+        let own_installer = (row.kind == "app" && stage != Stage::Missing).then_some("Housekeeper can't uninstall this one: it came with its own installer.");
         let panel = v_flex()
             .id("details")
-            .occlude()
-            .flex_none()
-            .h_full()
-            .w(px(DETAILS))
-            .p_5()
+            .map(|d| if lay.beside { d.flex_none().h_full().w(px(DETAILS)).border_l_1() } else { d.flex_1().min_w_0().min_h_0() })
+            .py_5()
+            .px(px(if lay.beside { 20. } else { lay.pad }))
             .gap(px(14.))
             .overflow_y_scroll()
-            .border_l_1()
             .border_color(c.line)
             .bg(c.side)
+            .children(top)
             .child(
                 h_flex()
                     .gap_3()
                     .child(app_icon(&row.name, row.icon.clone(), 48., false, cx))
-                    .child(v_flex().flex_1().min_w_0().child(div().text_size(px(17.)).font_semibold().line_clamp(2).child(name.clone())).child(div().text_xs().text_color(color).child(state)))
-                    .child(
-                        Button::new("close-details").ghost().icon(IconName::Close).tooltip("Close (Esc)").accessibility_label("Close details").on_click(cx.listener(|this, _, window, cx| {
-                            this.sel = None;
-                            window.focus(&this.focus, cx);
-                            cx.notify();
-                        })),
-                    ),
+                    .child(v_flex().flex_1().min_w_0().child(div().text_size(px(17.)).font_semibold().line_clamp(2).child(name.clone())).child(h_flex().gap_1().text_xs().text_color(color).children(spinner).child(div().min_w_0().child(state))))
+                    .children(close),
             )
             .children(moved)
+            // A risk is read before the command that takes it.
+            .children(risk.into_iter().map(|w| div().w_full().p_3().rounded_lg().border_1().border_color(c.amber.opacity(0.4)).bg(c.amber.opacity(0.08)).text_size(px(13.)).child(w)))
             .child(panel(facts, cx))
             .children(words.into_iter().map(|w| div().w_full().text_size(px(13.)).text_color(c.quiet).child(w)))
             .children(self.log_link(&name, "detail-log", cx).map(|b| h_flex().child(b)))
             .children(main.map(|b| v_flex().child(b)))
+            // In the place of the button that started it, so nothing moves.
+            .children(self.live_box(row, cx).filter(|_| stage == Stage::Running))
+            .children(news.map(|b| v_flex().child(b)))
             .when_some(skip, |d, (label, on)| {
-                d.child(v_flex().child(Button::new("skip-version").small().ghost().label(label).on_click(cx.listener(move |this, _, window, cx| {
+                d.child(v_flex().child(Button::new("skip-version").outline().label(label).on_click(cx.listener(move |this, _, window, cx| {
                     this.set_skipped(&name, on, cx);
                     window.focus(&this.focus, cx);
                 }))))
-            });
-        Some(if lay.beside { panel.into_any_element() } else { div().absolute().top_0().bottom_0().right_0().shadow_lg().child(panel).into_any_element() })
+            })
+            .children(uninstall.map(|b| v_flex().child(b)))
+            .children(own_installer.map(|w| div().w_full().text_xs().text_color(c.quiet).child(w)));
+        Some(panel.into_any_element())
     }
 
     // ── Messages ──────────────────────────────────────────────────────────────
 
-    fn toast_view(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+    /// `shown` is how far it is in view, from 0 to 1.
+    fn toast_view(&self, shown: f32, cx: &App) -> Option<impl IntoElement + use<>> {
         let c = Colors::of(cx);
-        let (text, _) = self.toast.as_ref()?;
+        if shown <= 0. {
+            return None;
+        }
+        let text = &self.last_toast;
         Some(
-            h_flex().absolute().left_0().right_0().bottom(px(52.)).justify_center().child(
+            h_flex().absolute().left_0().right_0().bottom(px(40. + 12. * shown)).opacity(shown).justify_center().child(
                 div().px_4().py_2().rounded_lg().bg(c.text).text_color(c.bg).text_size(px(13.)).child(LiveRegion::new("toast", text.clone())),
             ),
         )
     }
 
-    fn restart_question(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// The question over the window. `later` says its harmless button has the keys.
+    fn question_view(&self, lay: Layout, shown: f32, later: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let c = Colors::of(cx);
-        let names: Vec<&str> = self.rows.iter().filter(|r| self.stage(r) == Stage::Restart).map(|r| r.name.as_str()).collect();
-        div().absolute().inset_0().occlude().bg(gpui_kit::black().opacity(0.6)).flex().items_center().justify_center().child(
+        let quiet = |s: String| div().w_full().text_color(c.quiet).child(s);
+        let (title, body, no, yes) = match &self.last_question {
+            Some(Question::Remove(name, plan)) => {
+                let mut body: Vec<AnyElement> = plan.goes.iter().map(|g| quiet(g.clone()).into_any_element()).collect();
+                if plan.data.is_some() {
+                    let tick = Checkbox::new("remove-data").checked(self.remove_data).label("Move its settings and saved data to the trash too");
+                    body.push(
+                        tick.on_change(cx.listener(|this, on: &bool, _, cx| {
+                            this.remove_data = *on;
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    );
+                } else {
+                    body.push(quiet("Its settings stay on this computer.".into()).into_any_element());
+                }
+                body.push(quiet("If it is open, close it first.".into()).into_any_element());
+                let yes = Button::new("remove-now").danger().label("Uninstall").on_click(cx.listener(|this, _, window, cx| this.remove_now(window, cx)));
+                (format!("Uninstall {name}?"), body, "Cancel", yes)
+            }
+            _ => {
+                let names = |leaving: bool| -> Vec<&str> { self.rows.iter().filter(|r| self.stage(r) == Stage::Restart && r.leaving() == leaving).map(|r| r.name.as_str()).collect() };
+                let parts: Vec<String> = [("installing", names(false)), ("uninstalling", names(true))].into_iter().filter(|(_, n)| !n.is_empty()).map(|(w, n)| format!("{w} {}", n.join(" and "))).collect();
+                let body = quiet(format!("Save your work first. This finishes {}.", parts.join(", and ")));
+                let yes = Button::new("restart-now").outline().label("Restart computer").on_click(cx.listener(|this, _, window, cx| this.restart_now(window, cx)));
+                ("Restart your computer?".into(), vec![body.into_any_element()], "Later", yes)
+            }
+        };
+        div().absolute().inset_0().when(self.question.is_some(), |d| d.occlude()).opacity(shown).bg(gpui_kit::black().opacity(0.6)).flex().items_center().justify_center().child(
             v_flex()
+                .relative()
+                .top(px(10. * (1. - shown)))
                 .w(px(380.))
                 .p_5()
                 .gap_3()
@@ -701,38 +968,94 @@ impl Gui {
                 .border_1()
                 .border_color(c.line2)
                 .bg(c.card)
-                .child(LiveRegion::new("restart-title", "Restart now?").text_base().font_semibold())
-                .child(div().text_color(c.quiet).child(format!("Save your work first. This finishes installing {}.", names.join(" and "))))
+                .child(LiveRegion::new("question-title", title).text_base().font_semibold())
+                .children(body)
                 .child(
                     h_flex()
                         .justify_end()
                         .gap_2()
-                        .child(Button::new("restart-later").track_focus(&self.later_focus).outline().label("Later").on_click(cx.listener(|this, _, window, cx| this.close_restart(window, cx))))
-                        .child(Button::new("restart-now").primary().label("Restart now").on_click(cx.listener(|this, _, window, cx| this.restart_now(window, cx)))),
+                        // Enter presses the button with the ring.
+                        .child(div().rounded_lg().border_2().border_color(if later { c.blue } else { gpui_kit::transparent_black() }).child(
+                            Button::new("restart-later").track_focus(&self.later_focus).outline().label(no).on_click(cx.listener(|this, _, window, cx| this.close_question(window, cx))),
+                        ))
+                        .child(yes),
                 ),
         )
+        // The one key that works stays lit.
+        .child(div().absolute().bottom_0().right_0().w(px(lay.full)).child(self.key_bar(lay, false, true, cx)))
     }
-}
 
-/// The shortcuts of the table, always in view under it.
-fn key_bar(lay: Layout, cx: &App) -> impl IntoElement {
-    let c = Colors::of(cx);
-    let key = |k: &'static str| div().px_1p5().min_w(px(20.)).text_center().rounded_sm().border_1().border_color(c.line2).bg(c.hi).text_color(c.text).text_size(px(11.)).child(k);
-    let mut keys = vec![(vec!["↑", "↓"], "Move"), (vec!["Space"], "Select"), (vec!["U"], "Update"), (vec!["Enter"], "Details"), (vec!["Esc"], "Close"), (vec!["/"], "Search")];
-    if lay.main < 600. {
-        keys.retain(|(_, w)| !matches!(*w, "Details" | "Close"));
+    /// The page's shortcuts, always in view under it: the same ones everywhere, and one that can
+    /// do nothing now is dimmed. `list` is false under details that took the list's place.
+    fn key_bar(&self, lay: Layout, table: bool, list: bool, cx: &App) -> impl IntoElement + use<> {
+        let c = Colors::of(cx);
+        let open = self.sel.is_some();
+        let can = !self.checking && self.error.is_none();
+        let more = self.background(&self.shown(cx)).len();
+        let all = can && more > 0;
+        // The same words as the button.
+        let all_word = if all && self.busy() { "Update more" } else { "Update all" };
+        let at = self.rows.iter().find(|r| Some(&r.name) == self.cursor.as_ref());
+        let picked = if table && list { self.picks.len() } else { 0 };
+        let one = can && (!self.picks.is_empty() || at.is_some_and(|r| self.stage(r) == Stage::Ready));
+        let key = |k: &'static str| div().px_1p5().min_w(px(20.)).text_center().rounded_sm().border_1().border_color(c.line2).bg(c.hi).text_color(c.text).text_size(px(11.)).child(k);
+        let any = if table { !self.shown(cx).is_empty() } else { !self.board_groups(cx).is_empty() };
+        type Hint = (&'static [&'static str], &'static str, bool);
+        let mut keys: Vec<Hint> = vec![(&["↑", "↓"], if list { "Move" } else { "Next app" }, any)];
+        if table && list {
+            keys.push((&["Space"], "Select", at.is_some_and(|r| self.can_pick(r))));
+        }
+        keys.push((&["U"], if picked > 0 { "Update selected" } else { "Update" }, one));
+        if list {
+            keys.push((&["A"], all_word, all));
+        }
+        keys.push(if open {
+            (&["Esc"], "Close", true)
+        } else if picked > 0 {
+            (&["Esc"], "Clear", true)
+        } else {
+            (&["Enter"], "Details", at.is_some())
+        });
+        if list {
+            keys.push((&["F5"], "Check again", !self.busy() && !self.checking));
+            keys.push((&["/"], "Search", true));
+        }
+        if self.view == Page::Activity || (self.view == Page::Manage && !table) {
+            keys = vec![(&["↑", "↓"], "Scroll", true), (&["Esc"], "Back", true), (&["/"], "Search", true)];
+        }
+        if let Some(q) = &self.question {
+            keys = vec![(&["Enter", "Esc"], if matches!(q, Question::Restart) { "Later" } else { "Cancel" }, true)];
+        }
+        // Nothing is listed: only the keys that do something.
+        if !any && !table {
+            keys.retain(|k| k.2);
+        }
+        // Where they don't all fit, the dimmed ones go first, then those with a button or field in view.
+        let gap = if lay.full < 740. { 12. } else { 20. };
+        let wide = |k: &Hint| k.0.iter().map(|k| 14. + 7. * k.chars().count() as f32).sum::<f32>() + 8. + 6.6 * k.1.len() as f32 + gap;
+        let over = |keys: &[Hint]| keys.iter().map(wide).sum::<f32>() > lay.full - 2. * lay.pad + gap;
+        while over(&keys)
+            && let Some(i) = keys.iter().rposition(|k| !k.2)
+        {
+            keys.remove(i);
+        }
+        for spare in ["Check again", "Search", "Move"] {
+            if over(&keys) {
+                keys.retain(|k| k.1 != spare);
+            }
+        }
+        h_flex()
+            .flex_none()
+            .h(px(38.))
+            .px(px(lay.pad))
+            .gap(px(if lay.full < 740. { 12. } else { 20. }))
+            .border_t_1()
+            .border_color(c.line)
+            .bg(c.side)
+            .text_xs()
+            .text_color(c.quiet)
+            .children(keys.into_iter().map(|(k, word, on)| h_flex().flex_none().gap_1().when(!on, |d| d.opacity(0.4)).children(k.iter().map(|k| key(k))).child(div().pl_0p5().child(word))))
     }
-    h_flex()
-        .flex_none()
-        .h(px(38.))
-        .px(px(lay.pad))
-        .gap(px(if lay.narrow { 14. } else { 20. }))
-        .border_t_1()
-        .border_color(c.line)
-        .bg(c.side)
-        .text_xs()
-        .text_color(c.quiet)
-        .children(keys.into_iter().map(|(k, word)| h_flex().gap_1().children(k.into_iter().map(key)).child(div().pl_0p5().child(word))))
 }
 
 /// "installed → new" in about `room` characters, with only what changed in blue. The new version
@@ -748,14 +1071,49 @@ pub(super) fn version_line(row: &Row, room: usize, cx: &App) -> AnyElement {
         return line.child(div().truncate().text_color(c.blue).child(elide(to, room))).into_any_element();
     }
     let (old, all) = (from.chars().count(), to.chars().count());
-    let max = if old + all <= room { old.max(all) } else { all.min(room.saturating_sub(6).max(8)) };
+    // The room is counted at 6.1 px a character.
+    let wide = |a: &str, b: &str| version_width(a) + version_width(b) > room as f32 * 6.1;
+    let long = wide(from, to);
+    let arrow = || Icon::new(IconName::ArrowRight).size(px(12.)).flex_none().text_color(c.quiet);
+    let named = || SharedString::from(format!("ver-{}", row.name));
+    // Without the start they share, both often fit after all.
+    if long
+        && let Some((a, b)) = version_tails(from, to)
+        && !wide(&a, &b)
+    {
+        let new = h_flex().flex_none().child(div().pr(px(5.)).child(arrow())).child("…").child(div().font_semibold().text_color(c.blue).child(b.trim_start_matches('…').to_string()));
+        return line.id(named()).tooltip(tip(format!("Installed: {from}\nNew: {to}"))).child(div().min_w_0().truncate().child(a)).child(new).into_any_element();
+    }
+    // Too long side by side: one under the other, by the part that changed.
+    if long && room < all + 10 {
+        let (_, same, new) = version_parts(from, to, all);
+        let same = if all <= room { same } else { "…".into() };
+        let new = elide(&new, room.saturating_sub(same.chars().count()));
+        let old = version_tails(from, to).map_or_else(|| from.to_string(), |(a, _)| a);
+        return v_flex()
+            .min_w_0()
+            .text_size(px(12.5))
+            .line_height(px(16.))
+            .text_color(c.quiet)
+            .id(named())
+            .tooltip(tip(format!("Installed: {from}\nNew: {to}")))
+            .child(h_flex().min_w_0().gap(px(5.)).child(div().min_w_0().truncate().child(old)).child(arrow()))
+            .child(h_flex().min_w_0().child(same).child(div().truncate().font_semibold().text_color(c.blue).child(new)))
+            .into_any_element();
+    }
+    let max = if !long { old.max(all) } else { all.min(room.saturating_sub(6).max(8)) };
     let (a, same, new) = version_parts(from, to, max);
-    let a = elide(&a, room.saturating_sub(all.min(max)).max(6));
-    line.id(SharedString::from(format!("ver-{}", row.name)))
+    let a = if long { elide(&a, room.saturating_sub(all.min(max)).max(6)) } else { a };
+    line.id(named())
         .tooltip(tip(format!("Installed: {from}\nNew: {to}")))
         .child(div().min_w_0().truncate().child(a))
-        .child(h_flex().flex_none().child(div().pr(px(5.)).child("→")).child(same).child(div().font_semibold().text_color(c.blue).child(new)))
+        .child(h_flex().flex_none().child(div().pr(px(5.)).child(arrow())).child(same).child(div().font_semibold().text_color(c.blue).child(new)))
         .into_any_element()
+}
+
+/// The new version alone and in one colour, for a row that also says what is happening to it.
+pub(super) fn new_version(row: &Row, room: usize, cx: &App) -> AnyElement {
+    div().min_w_0().truncate().text_size(px(12.5)).text_color(Colors::of(cx).quiet).child(elide(row.latest.as_deref().unwrap_or(""), room)).into_any_element()
 }
 
 /// A tooltip with plain text.
@@ -764,7 +1122,7 @@ pub(super) fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut Ap
     move |window, cx| gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
 }
 
-fn capital(s: &str) -> String {
+pub(super) fn capital(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
@@ -792,9 +1150,16 @@ pub(super) fn muted(text: impl Into<SharedString>, cx: &App) -> Div {
 }
 
 /// An invisible layer that records where its row is drawn, under `key`.
-pub(super) fn track_bounds(bounds: &std::rc::Rc<std::cell::RefCell<HashMap<String, Bounds<Pixels>>>>, key: String) -> impl IntoElement {
+pub(super) fn track_bounds(bounds: &std::rc::Rc<std::cell::RefCell<HashMap<String, Bounds<Pixels>>>>, key: String) -> Canvas<Option<Bounds<Pixels>>> {
     let bounds = bounds.clone();
     canvas(move |b, _, _| bounds.borrow_mut().insert(key, b), |_, _, _, _| {}).absolute().size_full()
+}
+
+/// The light behind a row in a panel: always when `on`, else under the pointer. Inset, because
+/// the panel's corners are round. `group` is the row's own group.
+pub(super) fn row_glow(group: &str, on: bool, cx: &App) -> Div {
+    let hi = Colors::of(cx).hi;
+    div().absolute().inset(px(4.)).rounded_lg().when(on, |d| d.bg(hi)).group_hover(SharedString::from(group.to_string()), |s| s.bg(hi))
 }
 
 /// A bordered group of rows with hairlines between them.
@@ -808,11 +1173,6 @@ pub(super) fn panel(items: Vec<AnyElement>, cx: &App) -> Div {
         .bg(c.card)
         .overflow_hidden()
         .children(items.into_iter().enumerate().map(|(i, item)| div().when(i > 0, |d| d.border_t_1().border_color(c.line)).child(item)))
-}
-
-/// A section's title with a quiet line beside it.
-pub(super) fn section(title: impl Into<SharedString>, sub: impl Into<SharedString>, cx: &App) -> Div {
-    h_flex().gap_2p5().items_baseline().child(div().font_semibold().child(title.into())).child(div().text_size(px(13.)).text_color(Colors::of(cx).quiet).child(sub.into()))
 }
 
 /// The app's own icon when it loads; otherwise a plain tile with its first letter.

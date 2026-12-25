@@ -50,7 +50,7 @@ fn pick(name: &str, kind: &str, menu: Option<&str>) -> &'static str {
         return c;
     }
     match kind.split([' ', ',']).next().unwrap_or("") {
-        "system" | "firmware" | "upcheck" => "System",
+        "system" | "firmware" | "housekeeper" => "System",
         "brew" | "distrobox" | "container" | "rustup" | "npm" => "Development",
         "proton" => "Games",
         _ => "Utilities",

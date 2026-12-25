@@ -1,4 +1,4 @@
-//! The window version of upcheck: the same checks, with a button per app.
+//! The window version of Housekeeper: the same checks, with a button per app.
 //!
 //! Built on GPUI and gpui-component. This file holds the window's state and what it does;
 //! `view.rs` draws the frame, sidebar and header, `board.rs` the Updates page, `table.rs` the
@@ -8,6 +8,7 @@
 mod board;
 mod demo;
 mod logic;
+mod motion;
 mod pages;
 mod table;
 #[cfg(test)]
@@ -16,23 +17,35 @@ mod view;
 
 use crate::config;
 use crate::model::{Action, Row, Status};
+use crate::remove::{Plan, Removal};
+use gpui_kit::base::motion::{Transition, TransitionState};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 use logic::*;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The key context the window's shortcuts live in.
-const CONTEXT: &str = "Upcheck";
+const CONTEXT: &str = "Housekeeper";
 
-actions!(upcheck, [CheckAgain, Back, LineUp, LineDown, PageUp, PageDown, ScrollTop, ScrollBottom, Quit]);
+actions!(Housekeeper, [CheckAgain, Back, LineUp, LineDown, PageUp, PageDown, ScrollTop, ScrollBottom, ZoomIn, ZoomOut, ZoomReset, Quit]);
+
+thread_local! {
+    /// How large the window draws now.
+    static ZOOM: std::cell::Cell<f32> = const { std::cell::Cell::new(1.) };
+}
+
+/// Pixels at the present zoom. This stands in for GPUI's own `px` all through the window.
+fn px(v: f32) -> Pixels {
+    gpui_kit::px(v * ZOOM.get())
+}
 
 // The Lucide icons the window uses beyond gpui-kit's default set.
-gpui_kit::assets::icon_assets!(ExtraIcons, [Download, Clock, LayoutGrid, Gamepad2, Globe, Code, Play, FileText, Wrench, Cpu, Activity, SlidersHorizontal, Power, Eye]);
+gpui_kit::assets::icon_assets!(ExtraIcons, [ScrollText, Download, Clock, LayoutGrid, Gamepad2, Globe, Code, Play, FileText, Wrench, Cpu, Activity, SlidersHorizontal, Power, Eye, Hand]);
 
 /// gpui-kit's default icons plus `ExtraIcons`.
 struct Icons;
@@ -53,8 +66,8 @@ impl AssetSource for Icons {
 }
 
 pub fn run() -> Result<(), String> {
-    // `UPCHECK_GUI_SIZE=WxH` is a debug/screenshot override.
-    let (w, h) = std::env::var("UPCHECK_GUI_SIZE")
+    // `HOUSEKEEPER_GUI_SIZE=WxH` is a debug/screenshot override.
+    let (w, h) = std::env::var("HOUSEKEEPER_GUI_SIZE")
         .ok()
         .and_then(|s| s.split_once('x').and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?))))
         .unwrap_or((1240.0, 800.0));
@@ -65,10 +78,10 @@ pub fn run() -> Result<(), String> {
         // Closing the window ends the program.
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let options = WindowOptions {
-            titlebar: Some(TitlebarOptions { title: Some("upcheck".into()), ..Default::default() }),
-            app_id: Some("upcheck".into()),
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(w), px(h)), cx))),
-            window_min_size: Some(size(px(440.), px(440.))),
+            titlebar: Some(TitlebarOptions { title: Some("Housekeeper".into()), ..Default::default() }),
+            app_id: Some("housekeeper".into()),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(gpui_kit::px(w), gpui_kit::px(h)), cx))),
+            window_min_size: Some(size(gpui_kit::px(440.), gpui_kit::px(440.))),
             window_decorations: Some(WindowDecorations::Server),
             ..Default::default()
         };
@@ -95,6 +108,10 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("end", ScrollBottom, Some(CONTEXT)),
         KeyBinding::new("ctrl-q", Quit, None),
     ]);
+    // With and without Shift, and on the number pad.
+    cx.bind_keys(["ctrl-=", "ctrl-+", "ctrl-shift-=", "ctrl-shift-+", "ctrl-add"].map(|k| KeyBinding::new(k, ZoomIn, None)));
+    cx.bind_keys(["ctrl--", "ctrl-subtract"].map(|k| KeyBinding::new(k, ZoomOut, None)));
+    cx.bind_keys([KeyBinding::new("ctrl-0", ZoomReset, None)]);
 }
 
 /// What a demo check finds: fake rows (minus ignored ones), or a config error for `=error`.
@@ -108,9 +125,9 @@ fn demo_checked(mode: &str, ignore: &[String]) -> Result<Checked, String> {
 }
 
 /// Follow the desktop's light or dark preference (the colour-scheme portal setting, which Plasma
-/// sets from its colour scheme). `UPCHECK_THEME=light|dark` overrides it for screenshots.
+/// sets from its colour scheme). `HOUSEKEEPER_THEME=light|dark` overrides it for screenshots.
 fn apply_theme(window: &mut Window, cx: &mut App) {
-    let mode = match std::env::var("UPCHECK_THEME").as_deref() {
+    let mode = match std::env::var("HOUSEKEEPER_THEME").as_deref() {
         Ok("light") => ThemeMode::Light,
         Ok("dark") => ThemeMode::Dark,
         _ => match window.appearance() {
@@ -136,6 +153,8 @@ enum Msg {
     /// A file chosen in the AppImage picker.
     Picked(String),
     JobStarted { name: String },
+    /// The newest line a running update printed.
+    JobLine { name: String, line: String },
     JobDone { name: String, ok: bool, output: String },
 }
 
@@ -268,7 +287,21 @@ impl JobQueue {
             match unit {
                 JobUnit::One(Work { name, cmd, .. }) => {
                     let _ = tx.send_blocking(Msg::JobStarted { name: name.clone() });
-                    let (ok, output) = if demo { demo::job(&name) } else { run_shell(&cmd) };
+                    let mut said = String::new();
+                    let live = |text: &str| {
+                        if let Some(line) = live_line(text).filter(|l| *l != said) {
+                            said.clone_from(&line);
+                            let _ = tx.send_blocking(Msg::JobLine { name: name.clone(), line });
+                        }
+                    };
+                    let (ok, output) = if demo { demo::job(&name) } else { {
+                        // Left from an earlier try, it would stop this one at once.
+                        let stop = stop_file(&name);
+                        let _ = std::fs::remove_file(&stop);
+                        let done = run_shell(&cmd, &stop, live);
+                        let _ = std::fs::remove_file(&stop);
+                        done
+                    } };
                     let _ = tx.send_blocking(Msg::JobDone { name, ok, output });
                 }
                 // Every job in it was cancelled: don't ask for a password for nothing.
@@ -278,7 +311,15 @@ impl JobQueue {
                         let _ = tx.send_blocking(Msg::JobStarted { name: t.name.clone() });
                     }
                     let cmds: Vec<String> = admin.iter().map(|t| t.cmd.clone()).collect();
-                    let results = if demo { admin.iter().map(|t| demo::job(&t.name)).collect() } else { run_admin(&cmds) };
+                    let results = if demo { admin.iter().map(|t| demo::job(&t.name)).collect() } else {
+                        let mut said = String::new();
+                        run_admin(&cmds, |i, text| {
+                            if let Some((t, line)) = admin.get(i).zip(live_line(text).filter(|l| *l != said)) {
+                                said.clone_from(&line);
+                                let _ = tx.send_blocking(Msg::JobLine { name: t.name.clone(), line });
+                            }
+                        })
+                    };
                     for (t, (ok, output)) in admin.into_iter().zip(results) {
                         let _ = tx.send_blocking(Msg::JobDone { name: t.name, ok, output });
                     }
@@ -286,6 +327,14 @@ impl JobQueue {
             }
         });
     }
+}
+
+/// Something the window asks before it does it.
+#[derive(Clone)]
+enum Question {
+    Restart,
+    /// Uninstall this app?
+    Remove(String, Plan),
 }
 
 pub struct Gui {
@@ -298,14 +347,16 @@ pub struct Gui {
     recheck_queued: bool,
     containers: bool,
     jobs: HashMap<String, Job>,
-    /// Jobs finished and started in the current batch, for "2 of 5".
-    batch: (usize, usize),
-    /// Kind, time (HH:MM) and text of each line.
-    log: Vec<(LogKind, String, String)>,
-    /// The log entry asked for (an index into `log`); the log stops following new lines while set.
+    /// The newest line each running update printed.
+    live: HashMap<String, String>,
+    /// The last 30 days, kept on disk.
+    log: Vec<LogLine>,
+    /// The log entry asked for (an index into `log`); it stays in view while set.
     log_focus: Option<usize>,
+    /// The log's length before an entry was added above what is being read, and frames left to measure it.
+    log_keep: Option<(Pixels, u8)>,
     checked_at: Option<String>,
-    /// `UPCHECK_GUI_DEMO=1` (or `=states`, `=log`, `=checking`, `=error`, `=clean`): fake rows and jobs.
+    /// `HOUSEKEEPER_GUI_DEMO=1` (or `=states`, `=log`, `=checking`, `=error`, `=clean`): fake rows and jobs.
     /// Nothing is run or installed.
     demo: Option<String>,
     view: Page,
@@ -317,7 +368,6 @@ pub struct Gui {
     seen: HashMap<String, (String, Option<PathBuf>)>,
     /// The last change made on "Manage apps": (failed, message).
     manage_note: Option<(bool, String)>,
-    filter: Entity<InputState>,
     /// "Search apps": any text shows the table of matches, whatever the page.
     search: Entity<InputState>,
     /// The app whose details are open, and the table's keyboard row, by name.
@@ -332,11 +382,32 @@ pub struct Gui {
     /// Skipped versions, chosen categories and today's finished updates.
     saved: Saved,
     today: String,
-    /// "Restart now?" is showing; its Later button gets the keys.
-    confirm_restart: bool,
+    /// The question showing; its harmless button gets the keys.
+    question: Option<Question>,
+    last_question: Option<Question>,
+    /// "Move its settings to the trash too" is ticked.
+    remove_data: bool,
     later_focus: FocusHandle,
+    /// Apps whose job is to uninstall them, not to update them.
+    removing: HashSet<String>,
     /// A short message at the bottom of the window, and the timer that removes it.
     toast: Option<(String, Task<()>)>,
+    /// The message and the question as last shown, how far in view they are, and the same for the details.
+    last_toast: String,
+    toast_in: TransitionState<f32>,
+    question_in: TransitionState<f32>,
+    details_in: TransitionState<f32>,
+    /// The app in the details, kept while they close, and whether they take the page's place.
+    last_sel: Option<String>,
+    details_over: bool,
+    /// When the page last changed, from which one, and how far the new one is in view.
+    turn: Option<std::time::Instant>,
+    turn_from: Page,
+    turned: f32,
+    /// Where the sidebar's lines were last drawn, by label.
+    nav_bounds: std::rc::Rc<std::cell::RefCell<HashMap<String, Bounds<Pixels>>>>,
+    glide: Option<motion::Glide>,
+    places: std::rc::Rc<std::cell::RefCell<motion::Places>>,
     form: Option<Form>,
     /// kdialog or zenity is there to pick an AppImage file.
     picker: bool,
@@ -350,6 +421,8 @@ pub struct Gui {
     row_bounds: std::rc::Rc<std::cell::RefCell<HashMap<String, Bounds<Pixels>>>>,
     /// A row to scroll into view, and frames to wait until the layout it needs is drawn.
     reveal: Option<(String, u8)>,
+    /// A row to keep at this height while details open or close, and frames to wait for the new layout.
+    hold: Option<(String, Pixels, u8)>,
     /// A focus handle per row (same keys as `row_bounds`), so a focused control inside is noticed.
     row_focus: std::cell::RefCell<HashMap<String, FocusHandle>>,
     /// The row holding keyboard focus at the last frame.
@@ -375,8 +448,8 @@ pub struct Gui {
 
 impl Gui {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Gui {
-        let demo = std::env::var("UPCHECK_GUI_DEMO").ok().filter(|v| !v.is_empty() && v != "0");
-        let view = std::env::var("UPCHECK_GUI_VIEW").ok();
+        let demo = std::env::var("HOUSEKEEPER_GUI_DEMO").ok().filter(|v| !v.is_empty() && v != "0");
+        let view = std::env::var("HOUSEKEEPER_GUI_VIEW").ok();
         Self::build(demo, view.as_deref(), window, cx)
     }
 
@@ -392,15 +465,9 @@ impl Gui {
                 }
             }
         });
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search apps"));
         let subscriptions = vec![
             cx.observe_window_appearance(window, |_, window, cx| apply_theme(window, cx)),
-            cx.subscribe(&filter, |_, _, e: &InputEvent, cx| {
-                if matches!(e, InputEvent::Change) {
-                    cx.notify();
-                }
-            }),
             cx.subscribe(&search, |this, _, e: &InputEvent, cx| {
                 if matches!(e, InputEvent::Change) {
                     this.reset_table();
@@ -420,9 +487,10 @@ impl Gui {
             recheck_queued: false,
             containers: false,
             jobs: HashMap::new(),
-            batch: (0, 0),
+            live: HashMap::new(),
             log: vec![],
             log_focus: None,
+            log_keep: None,
             checked_at: None,
             demo,
             view: Page::Updates,
@@ -430,7 +498,6 @@ impl Gui {
             tracked: vec![],
             seen: HashMap::new(),
             manage_note: None,
-            filter,
             search,
             sel: None,
             cursor: None,
@@ -440,9 +507,24 @@ impl Gui {
             source_filter: None,
             saved: Saved::default(),
             today: today(),
-            confirm_restart: false,
+            question: None,
+            last_question: None,
+            remove_data: false,
             later_focus: cx.focus_handle(),
+            removing: HashSet::new(),
             toast: None,
+            last_toast: String::new(),
+            toast_in: Default::default(),
+            question_in: Default::default(),
+            details_in: Default::default(),
+            last_sel: None,
+            details_over: false,
+            turn: None,
+            turn_from: Page::Updates,
+            turned: 1.,
+            nav_bounds: Default::default(),
+            glide: None,
+            places: Default::default(),
             form: None,
             picker: crate::util::have("kdialog") || crate::util::have("zenity"),
             config_mtime: None,
@@ -451,6 +533,7 @@ impl Gui {
             log_scroll: ScrollHandle::new(),
             row_bounds: Default::default(),
             reveal: None,
+            hold: None,
             row_focus: Default::default(),
             focused_row: None,
             drawn_rows: Default::default(),
@@ -468,12 +551,34 @@ impl Gui {
         match view {
             Some("manage") => gui.view = Page::Manage,
             Some("all") => gui.view = Page::All,
+            Some("activity") => gui.view = Page::Activity,
             Some("details") => {
                 gui.view = Page::All;
                 gui.sel = Some("DemoMusic".into());
+                gui.cursor = gui.sel.clone();
+            }
+            // The keyboard's row, ticked rows, and a held back app's details.
+            Some("cursor") => gui.cursor = Some("Firefox".into()),
+            Some("ticked") => {
+                gui.view = Page::All;
+                gui.picks = ["Firefox", "DemoMusic"].map(String::from).into();
+                gui.cursor = Some("DemoMusic".into());
+            }
+            Some("held") => {
+                gui.sel = Some("UEFI dbx".into());
+                gui.cursor = gui.sel.clone();
             }
             Some("category") => gui.view = Page::Category(2),
-            Some("restart") => gui.confirm_restart = true,
+            Some("restart") => gui.ask_restart(window, cx),
+            Some(v) if v.starts_with("uninstall:") => {
+                gui.select(&v[10..], cx);
+                // The rows come with the first check; the question is for a picture of it now.
+                if let Some(removal) = demo::rows().into_iter().find(|r| r.name == v[10..]).and_then(|r| r.remove) {
+                    let mut plan = removal.plan();
+                    plan.data = matches!(removal, Removal::Flatpak { .. }).then(PathBuf::new);
+                    gui.ask(Question::Remove(v[10..].to_string(), plan), window, cx);
+                }
+            }
             Some(v @ ("add" | "add-error")) => {
                 gui.view = Page::Manage;
                 let f = Form::new(window, cx);
@@ -500,6 +605,7 @@ impl Gui {
             gui.ignore = vec!["Bottles".into()];
         } else {
             gui.saved = load_saved();
+            gui.log = load_log(&log_path());
         }
         if gui.demo.is_none() && let Some(c) = load_gui_cache() {
             // The list from last time, drawn in the first frame while the check runs.
@@ -517,7 +623,7 @@ impl Gui {
 
     /// Remember each app's kind and icon, so "Manage apps" keeps them once its row is gone.
     fn learn(&mut self, rows: &[Row], tracked: &[Tracked], ignored_icons: Vec<(String, PathBuf)>) {
-        for r in rows.iter().filter(|r| r.kind != "upcheck") {
+        for r in rows.iter().filter(|r| r.kind != "housekeeper") {
             self.seen.insert(r.name.to_lowercase(), (r.kind.clone(), r.icon.clone()));
         }
         for t in tracked.iter().filter(|t| t.icon.is_some()) {
@@ -578,8 +684,9 @@ impl Gui {
         let demo_ignore = self.ignore.clone();
         std::thread::spawn(move || {
             let result = if let Some(mode) = demo {
-                // `=checking` holds the checking state long enough to look at it.
-                std::thread::sleep(Duration::from_secs(if mode == "checking" { 600 } else { 2 }));
+                // `=checking` holds the checking state long enough to look at it. Tests hand the
+                // window their own results: a late reply from this thread would fail them.
+                std::thread::sleep(Duration::from_secs(if mode == "checking" || cfg!(test) { 600 } else { 2 }));
                 demo_checked(&mode, &demo_ignore)
             } else {
                 config::load().map(|cfg| {
@@ -595,6 +702,19 @@ impl Gui {
             };
             let _ = tx.send_blocking(Msg::Checked(result));
         });
+    }
+
+    /// Check one app again, after its last check failed. One Housekeeper found by itself has no check
+    /// of its own, so that runs them all.
+    fn check_one(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.checking || self.busy() {
+            return;
+        }
+        if self.demo.is_none() && self.tracked.iter().any(|t| t.name.eq_ignore_ascii_case(name)) {
+            self.start_recheck(vec![name.to_string()], cx);
+        } else {
+            self.check_again(cx);
+        }
     }
 
     /// Check only these tracked apps again (right after their updates ran): a moment, not a full check.
@@ -642,10 +762,8 @@ impl Gui {
         // The button that started this goes away; keep the keys working.
         window.focus(&self.focus, cx);
         if !self.busy() {
-            self.batch = (0, 0);
             self.completed_in_batch.clear();
         }
-        self.batch.1 += items.len();
         for t in &items {
             self.jobs.insert(t.name.clone(), Job::Queued);
         }
@@ -730,7 +848,8 @@ impl Gui {
                         self.checked_at = Some(now());
                         self.save_cache();
                         if matches!(self.demo.as_deref(), Some("states" | "log")) && self.log.is_empty() {
-                            demo::preset(&mut self.jobs, &mut self.log, &mut self.batch);
+                            demo::preset(&mut self.jobs, &mut self.log);
+                            self.live.insert("DemoMusic".into(), "Downloading 12.6 of 20.1 MB, 62%".into());
                             // `=log` shows the window as "Show log" on the failed row leaves it.
                             if self.demo.as_deref() == Some("log") {
                                 let failed = self.jobs.iter().find_map(|(n, j)| match j {
@@ -753,9 +872,23 @@ impl Gui {
             Msg::JobStarted { name } => {
                 self.jobs.insert(name, Job::Running);
             }
+            Msg::JobLine { name, line } => {
+                self.live.insert(name, line);
+            }
+            // Stopped on request: the row is as it was.
+            Msg::JobDone { name, ok: false, output } if output.ends_with(crate::util::STOPPED) => {
+                self.live.remove(&name);
+                self.jobs.remove(&name);
+                self.say(format!("{name} stopped. Nothing was changed."), cx);
+                if !self.busy() && !self.completed_in_batch.is_empty() {
+                    self.completed_in_batch.clear();
+                    recheck = true;
+                }
+            }
             Msg::JobDone { name, ok, output } => {
-                self.batch.0 += 1;
                 self.completed_in_batch.push(name.clone());
+                self.live.remove(&name);
+                let removed = self.removing.remove(&name);
                 let install = self.rows.iter().any(|r| r.name == name && r.status == Status::NotInstalled);
                 let word = match (ok, install) {
                     (true, true) => "installed",
@@ -765,16 +898,32 @@ impl Gui {
                 };
                 let kind = if ok { LogKind::Done } else { LogKind::Failed };
                 let log_at = self.log.len();
-                self.log.push((kind, now(), format!("{name} {word}")));
-                self.log.extend(output.lines().map(|l| (LogKind::Output, String::new(), l.to_string())));
-                // Follow new lines only while the open log sits at its end, so someone reading
-                // further up (or at a "Show log" entry) keeps their place.
-                let at_end = self.log_scroll.offset().y <= -self.log_scroll.max_offset().y + px(1.);
-                if self.view == Page::Activity && at_end {
-                    self.log_focus = None;
-                    self.log_scroll.scroll_to_bottom();
+                // Which version it was before is what matters when an app breaks later.
+                let row = self.rows.iter().find(|r| r.name == name && !is_count(r));
+                let versions = match row.map(|r| (r.installed.as_deref(), r.latest.as_deref())) {
+                    Some((Some(a), Some(b))) if !install => format!(" from {a} to {b}"),
+                    Some((None, Some(b))) if !install => format!(" to {b}"),
+                    _ => String::new(),
+                };
+                let line = match (removed, ok, row.and_then(|r| r.installed.as_deref())) {
+                    (true, true, Some(v)) => format!("{name} {v} uninstalled"),
+                    (true, true, None) => format!("{name} uninstalled"),
+                    (true, false, _) => format!("{name} failed to uninstall"),
+                    _ => format!("{name} {word}{versions}"),
+                };
+                self.log.push((kind, stamp(), line));
+                // What a success printed only says it again.
+                if !ok {
+                    self.log.extend(output.lines().map(|l| (LogKind::Output, String::new(), l.to_string())));
                 }
-                if ok {
+                if self.demo.is_none() {
+                    save_log(&log_path(), &self.log);
+                }
+                // The newest entry is on top. Someone reading further down keeps their place.
+                if self.view == Page::Activity && (self.log_focus.is_some() || self.log_scroll.offset().y < px(0.)) {
+                    self.log_keep = Some((self.log_scroll.max_offset().y, 3));
+                }
+                if ok && !removed {
                     self.today = today();
                     let (day, done) = (self.today.clone(), (name.clone(), self.today.clone()));
                     self.saved.done.retain(|d| d.1 == day && d.0 != name);
@@ -782,7 +931,12 @@ impl Gui {
                     self.store_saved();
                 }
                 let job = if ok { Job::Done } else { Job::Failed { reason: failure_reason(&output), log_at } };
-                self.jobs.insert(name, job);
+                if removed {
+                    self.jobs.remove(&name);
+                    self.gone(&name, ok, cx);
+                } else {
+                    self.jobs.insert(name, job);
+                }
                 if !self.busy() {
                     let names = std::mem::take(&mut self.completed_in_batch);
                     let tracked = |n: &String| self.tracked.iter().any(|t| t.name.eq_ignore_ascii_case(n));
@@ -799,6 +953,28 @@ impl Gui {
             self.start_check(cx);
         }
         cx.notify();
+    }
+
+    /// An uninstall ended: say so, and take the app off the list until the check that follows.
+    fn gone(&mut self, name: &str, ok: bool, cx: &mut Context<Self>) {
+        if !ok {
+            return self.say(format!("{name} couldn't be uninstalled. Activity shows why."), cx);
+        }
+        let how = self.rows.iter().find(|r| r.name == name).and_then(|r| r.remove.clone());
+        match how {
+            // The check turns this row into "Restart to finish".
+            Some(Removal::Rpm { .. }) => return self.say(format!("{name} is gone after a restart"), cx),
+            Some(Removal::AppImage { .. }) => self.say(format!("{name} is uninstalled. It is in the trash."), cx),
+            _ => self.say(format!("{name} is uninstalled"), cx),
+        }
+        self.picks.remove(name);
+        self.rows.retain(|r| r.name != name);
+        self.rev += 1;
+    }
+
+    /// The updates running right now, in list order.
+    fn running(&self) -> Vec<&Row> {
+        self.rows.iter().filter(|r| self.jobs.get(&r.name) == Some(&Job::Running)).collect()
     }
 
     fn busy(&self) -> bool {
@@ -850,7 +1026,7 @@ impl Gui {
 
     /// Scroll the list so a row is fully visible, once the layout it needs is drawn.
     /// Called while drawing; asks for another frame until the row's place is known.
-    fn reveal_row(&mut self, window: &mut Window) {
+    fn reveal_row(&mut self, window: &mut Window, cx: &App) {
         let Some((name, frames)) = self.reveal.take() else { return };
         if frames > 0 {
             self.reveal = Some((name, frames - 1));
@@ -870,18 +1046,66 @@ impl Gui {
         }
         let y = y.clamp(-self.scroll.max_offset().y, px(0.));
         if y != self.scroll.offset().y {
+            let list = self.scroll.clone();
+            self.glide_to(&list, y, cx);
+            window.request_animation_frame();
+        }
+    }
+
+    /// Details opening or closing lays the page out again: remember where `name` is now.
+    fn hold_place(&mut self, name: &str) {
+        let key = format!("row:{name}");
+        let top = self.row_bounds.borrow().get(&key).map(|b| b.top());
+        self.hold = top.map(|t| (key, t, 1));
+    }
+
+    /// Scroll so the held row is back under the pointer, as far as the page can scroll.
+    /// Called while drawing. While the details slide (`moving`) every frame lays the page out again.
+    fn hold_row(&mut self, moving: bool, window: &mut Window) {
+        let Some((key, top, frames)) = self.hold.take() else { return };
+        if frames > 0 {
+            self.hold = Some((key, top, frames - 1));
+            window.request_animation_frame();
+            return;
+        }
+        let Some(row) = self.row_bounds.borrow().get(&key).copied() else { return };
+        if moving {
+            self.hold = Some((key, top, 1));
+        }
+        let was = self.scroll.offset().y;
+        let y = (was + top - row.top()).clamp(-self.scroll.max_offset().y, px(0.));
+        if (y - was).abs() >= px(1.) {
             self.scroll.set_offset(point(px(0.), y));
             window.request_animation_frame();
         }
     }
 
-    /// Put the activity log at the entry starting at `at` when given, else at the end.
+    fn close_details(&mut self) {
+        if let Some(name) = self.sel.take() {
+            self.hold_place(&name);
+        }
+    }
+
+    /// Put the activity log at the entry starting at `at` when given, else at the newest, on top.
     fn show_log(&mut self, at: Option<usize>) {
         self.log_focus = at;
         match at {
             // Each entry (heading plus its output) is one child of the log's list.
-            Some(i) => self.log_scroll.scroll_to_top_of_item(self.log[..i].iter().filter(|(k, _, _)| *k != LogKind::Output).count()),
-            None => self.log_scroll.scroll_to_bottom(),
+            Some(i) => self.log_scroll.scroll_to_top_of_item(self.log[i + 1..].iter().filter(|(k, _, _)| *k != LogKind::Output).count() + self.running().len().min(1)),
+            None => self.log_scroll.set_offset(point(px(0.), px(0.))),
+        }
+    }
+
+    /// Once a new entry on top has been measured, move down by its height.
+    fn keep_log_place(&mut self, window: &mut Window) {
+        let Some((before, frames)) = self.log_keep.take() else { return };
+        let grown = self.log_scroll.max_offset().y - before;
+        if grown != px(0.) {
+            let y = self.log_scroll.offset().y - grown;
+            self.log_scroll.set_offset(point(px(0.), y.min(px(0.))));
+        } else if frames > 0 {
+            self.log_keep = Some((before, frames - 1));
+            window.request_animation_frame();
         }
     }
 
@@ -892,7 +1116,9 @@ impl Gui {
     }
 
     fn stage(&self, r: &Row) -> Stage {
-        stage_of(r, &r.action(), self.jobs.get(&r.name), self.saved.skipped.get(&r.name).map(String::as_str), self.done_today(&r.name))
+        // One being uninstalled stays where it is on the page.
+        let job = self.jobs.get(&r.name).filter(|_| !self.removing.contains(&r.name));
+        stage_of(r, &r.action(), job, self.saved.skipped.get(&r.name).map(String::as_str), self.done_today(&r.name))
     }
 
     /// Position in `category::ALL`: the user's choice, else the one worked out for the app.
@@ -908,7 +1134,8 @@ impl Gui {
 
     /// All apps, a category and search results share the table.
     fn is_table(&self, cx: &App) -> bool {
-        matches!(self.view, Page::All | Page::Category(_)) || !self.query(cx).is_empty()
+        // On "Manage apps" the search narrows that page's own list.
+        matches!(self.view, Page::All | Page::Category(_)) || (self.view != Page::Manage && !self.query(cx).is_empty())
     }
 
     /// The table's rows before its status buttons are applied, with each row's stage.
@@ -958,21 +1185,37 @@ impl Gui {
             rows.reverse();
         }
         let part = |fits: &dyn Fn(Stage) -> bool| -> Vec<(&Row, Stage)> { rows.iter().filter(|(_, s)| fits(*s)).copied().collect() };
-        let mut updates = part(&Stage::pending);
-        if self.sort == (Sort::Name, false) {
-            // What needs doing first.
-            updates.sort_by_key(|(_, s)| [Stage::Running, Stage::Ready, Stage::Restart, Stage::Choice, Stage::Waiting].iter().position(|x| x == s));
-        }
+        // A running or just finished update keeps its place, so no button moves under the pointer.
+        let updates = rows.iter().filter(|(r, s)| self.in_updates(r, *s)).copied().collect();
+        let done = rows.iter().filter(|(r, s)| *s == Stage::Done && !self.in_updates(r, *s)).copied().collect();
         let mut out = vec![
             ("Updates", "", updates),
-            ("Can't check", "", part(&|s| matches!(s, Stage::Manual | Stage::Broken))),
-            ("Updated today", "", part(&|s| s == Stage::Done)),
+            ("Restart to finish", "", part(&|s| s == Stage::Restart)),
+            ("Held back", "Update all skips these", part(&Stage::held)),
+            ("Not checked", "", [part(&|s| s == Stage::Broken), part(&|s| s == Stage::Manual)].concat()),
+            ("Updated today", "", done),
             ("Skipped", "Until the next version", part(&|s| s == Stage::Skipped)),
             ("Up to date", "", part(&|s| s == Stage::UpToDate)),
             ("Not installed", "", part(&|s| s == Stage::Missing)),
         ];
         out.retain(|(_, _, l)| !l.is_empty());
         out
+    }
+
+    /// Listed under "Updates": to install, installing, or installed and waiting for the check
+    /// that confirms it once every update has ended.
+    fn in_updates(&self, r: &Row, s: Stage) -> bool {
+        s.pending() || (s == Stage::Done && r.status != Status::UpToDate)
+    }
+
+    /// Start every ready update on screen.
+    fn update_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let page = self.is_table(cx) || self.view == Page::Updates;
+        let work = self.background(&self.shown(cx));
+        // A broken config makes every `housekeeper get` fail.
+        if page && !work.is_empty() && !self.checking && self.error.is_none() {
+            self.start_jobs(work, window, cx);
+        }
     }
 
     /// What "Update all" runs: every ready update on screen that runs here and hasn't been tried.
@@ -983,12 +1226,6 @@ impl Gui {
     /// The ticked rows that have an update to run here.
     fn picked_work(&self) -> Vec<Work> {
         self.rows.iter().filter(|r| self.picks.contains(&r.name) && self.stage(r) == Stage::Ready).filter_map(task_for).collect()
-    }
-
-    /// How far the running batch is, 0 to 1.
-    fn progress(&self) -> Option<f32> {
-        let (done, all) = self.batch;
-        (self.busy() && all > 0).then(|| done as f32 / all as f32)
     }
 
     // ── Choices ───────────────────────────────────────────────────────────────
@@ -1005,19 +1242,27 @@ impl Gui {
         if self.demo.is_none()
             && let Err(e) = save_saved(&self.saved)
         {
-            self.log.push((LogKind::Failed, now(), "Couldn't save your choices".into()));
+            self.log.push((LogKind::Failed, stamp(), "Couldn't save your choices".into()));
             self.log.push((LogKind::Output, String::new(), e));
         }
     }
 
     fn select(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.sel.is_none() {
+            self.hold_place(name);
+        }
         self.sel = Some(name.to_string());
         self.cursor = Some(name.to_string());
         cx.notify();
     }
 
+    /// Can this row be ticked? Only what "Update" can install has a box.
+    fn can_pick(&self, r: &Row) -> bool {
+        self.stage(r) == Stage::Ready
+    }
+
     fn toggle_pick(&mut self, name: &str, cx: &mut Context<Self>) {
-        if !self.picks.remove(name) {
+        if !self.picks.remove(name) && self.rows.iter().any(|r| r.name == name && self.can_pick(r)) {
             self.picks.insert(name.to_string());
         }
         cx.notify();
@@ -1047,7 +1292,17 @@ impl Gui {
     fn cancel_job(&mut self, name: &str, cx: &mut Context<Self>) {
         if self.queue.cancel(name) {
             self.jobs.remove(name);
-            self.batch.1 = self.batch.1.saturating_sub(1);
+            self.removing.remove(name);
+        }
+        cx.notify();
+    }
+
+    /// Ask a running download to stop. It answers with `JobDone`.
+    fn stop_job(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.demo.is_none()
+            && let Err(e) = std::fs::write(stop_file(name), "")
+        {
+            self.say(format!("Couldn't stop {name}: {e}"), cx);
         }
         cx.notify();
     }
@@ -1061,25 +1316,59 @@ impl Gui {
                 cx.notify();
             });
         });
+        self.last_toast.clone_from(&text);
         self.toast = Some((text, timer));
         cx.notify();
     }
 
     /// "Restart": ask first.
     fn ask_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.confirm_restart = true;
+        self.ask(Question::Restart, window, cx);
+    }
+
+    fn ask(&mut self, question: Question, window: &mut Window, cx: &mut Context<Self>) {
+        self.last_question = Some(question.clone());
+        self.question = Some(question);
+        self.remove_data = false;
         window.focus(&self.later_focus, cx);
         cx.notify();
     }
 
-    fn close_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.confirm_restart = false;
+    /// "Uninstall…": say what goes, and ask first.
+    fn ask_remove(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.checking || self.jobs.get(name).is_some_and(Job::active) {
+            return;
+        }
+        let Some(row) = self.rows.iter().find(|r| r.name == name) else { return };
+        let Some(removal) = &row.remove else { return };
+        let mut plan = removal.plan();
+        // Installed twice, both copies share one settings folder.
+        let id = |r: &Row| if let Some(Removal::Flatpak { id, .. }) = &r.remove { Some(id.clone()) } else { None };
+        if self.rows.iter().filter(|r| id(r).is_some() && id(r) == id(row)).count() > 1 {
+            plan.data = None;
+        }
+        self.ask(Question::Remove(name.to_string(), plan), window, cx);
+    }
+
+    fn remove_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Question::Remove(name, plan)) = self.question.clone() else { return };
+        self.close_question(window, cx);
+        if self.jobs.get(&name).is_some_and(Job::active) {
+            return;
+        }
+        let cmd = plan.removal.command(plan.data.as_deref().filter(|_| self.remove_data));
+        self.removing.insert(name.clone());
+        self.start_jobs(vec![Work { name, cmd: with_self(&cmd), admin: false }], window, cx);
+    }
+
+    fn close_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.question = None;
         window.focus(&self.focus, cx);
         cx.notify();
     }
 
     fn restart_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_restart(window, cx);
+        self.close_question(window, cx);
         // An update cut off halfway could leave an app broken.
         if self.busy() {
             return self.say("Restart when the updates have finished".into(), cx);
@@ -1112,7 +1401,7 @@ impl Gui {
                     }
                     Err(e) => {
                         let log_at = self.log.len();
-                        self.log.push((LogKind::Failed, now(), format!("{name} couldn't open a terminal")));
+                        self.log.push((LogKind::Failed, stamp(), format!("{name} couldn't open a terminal")));
                         self.log.push((LogKind::Output, String::new(), e));
                         self.jobs.insert(name, Job::Failed { reason: "couldn't open a terminal", log_at });
                     }
@@ -1180,7 +1469,7 @@ impl Gui {
         }
     }
 
-    /// Every app upcheck knows about: rows from the last check, `[[app]]` entries and the ignore list.
+    /// Every app Housekeeper knows about: rows from the last check, `[[app]]` entries and the ignore list.
     fn entries(&self) -> Vec<Entry> {
         let off = |n: &str| self.ignore.iter().any(|i| i.trim().eq_ignore_ascii_case(n.trim()));
         let seen = |n: &str| self.seen.get(&n.to_lowercase()).cloned().unwrap_or_default();
@@ -1198,17 +1487,17 @@ impl Gui {
             have.insert(t.name.to_lowercase());
             have.extend(t.flatpak.iter().map(|f| f.to_lowercase()));
             let checked = !off(&t.name) && !t.flatpak.as_deref().is_some_and(off);
-            out.push(Entry { name: t.name.clone(), kind, icon, checked, tracked: true, alt: t.flatpak.clone() });
+            out.push(Entry { name: t.name.clone(), kind, icon, checked, alt: t.flatpak.clone() });
         }
-        for r in self.rows.iter().filter(|r| r.kind != "upcheck") {
+        for r in self.rows.iter().filter(|r| r.kind != "housekeeper") {
             if have.insert(r.name.to_lowercase()) {
-                out.push(Entry { name: r.name.clone(), kind: r.kind.clone(), icon: r.icon.clone(), checked: !off(&r.name), tracked: false, alt: None });
+                out.push(Entry { name: r.name.clone(), kind: r.kind.clone(), icon: r.icon.clone(), checked: !off(&r.name), alt: None });
             }
         }
         for name in self.ignore.iter().map(|i| i.trim()).filter(|i| !i.is_empty()) {
             if have.insert(name.to_lowercase()) {
                 let (kind, icon) = seen(name);
-                out.push(Entry { name: name.to_string(), kind, icon, checked: false, tracked: false, alt: None });
+                out.push(Entry { name: name.to_string(), kind, icon, checked: false, alt: None });
             }
         }
         out.sort_by_key(|e| e.name.to_lowercase());
@@ -1283,6 +1572,11 @@ impl Gui {
         }
         self.search.update(cx, |s, cx| s.set_value("", window, cx));
         self.reset_table();
+        if page != self.view {
+            self.turn = Some(cx.background_executor().now());
+            self.turn_from = self.view;
+        }
+        self.glide = None;
         self.view = page;
         self.scroll.set_offset(point(px(0.), px(0.)));
         if page == Page::Activity {
@@ -1375,7 +1669,7 @@ impl Gui {
     /// Is the user typing in a text field?
     fn typing(&self, window: &Window, cx: &App) -> bool {
         let focused = |s: &Entity<InputState>| s.read(cx).focus_handle(cx).contains_focused(window, cx);
-        focused(&self.filter) || focused(&self.search) || self.form.as_ref().is_some_and(|f| f.inputs().into_iter().any(focused))
+        focused(&self.search) || self.form.as_ref().is_some_and(|f| f.inputs().into_iter().any(focused))
     }
 
     // ── Keyboard ──────────────────────────────────────────────────────────────
@@ -1389,8 +1683,8 @@ impl Gui {
     /// Escape steps back one thing at a time: a question, a text field, the details, the search,
     /// the form, then the page.
     fn on_back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
-        if self.confirm_restart {
-            self.close_restart(window, cx);
+        if self.question.is_some() {
+            self.close_question(window, cx);
         } else if self.search.read(cx).focus_handle(cx).contains_focused(window, cx) {
             self.search.update(cx, |s, cx| s.set_value("", window, cx));
             window.focus(&self.focus, cx);
@@ -1399,8 +1693,11 @@ impl Gui {
             window.focus(&self.focus, cx);
             cx.notify();
         } else if self.sel.is_some() {
-            self.sel = None;
+            self.close_details();
             window.focus(&self.focus, cx);
+            cx.notify();
+        } else if self.is_table(cx) && !self.picks.is_empty() {
+            self.picks.clear();
             cx.notify();
         } else if !self.query(cx).is_empty() {
             self.search.update(cx, |s, cx| s.set_value("", window, cx));
@@ -1415,7 +1712,7 @@ impl Gui {
     /// Keys without a modifier. Text fields and focused buttons keep theirs.
     fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
-        if k.modifiers.control || k.modifiers.alt || k.modifiers.platform || self.confirm_restart || self.typing(window, cx) {
+        if k.modifiers.control || k.modifiers.alt || k.modifiers.platform || self.question.is_some() || self.typing(window, cx) {
             return;
         }
         if k.key == "/" {
@@ -1425,7 +1722,12 @@ impl Gui {
             window.prevent_default();
             return cx.notify();
         }
-        if !self.is_table(cx) {
+        // Holding the key down must not start what a finished update brings up next.
+        if k.key == "a" && !e.is_held {
+            return self.update_all(window, cx);
+        }
+        let table = self.is_table(cx);
+        if !table && self.view != Page::Updates {
             return;
         }
         let on_window = self.focus.is_focused(window);
@@ -1442,7 +1744,7 @@ impl Gui {
                     self.start_jobs(work, window, cx);
                 }
             }
-            "space" if on_window => {
+            "space" if on_window && table => {
                 if let Some(name) = self.cursor.clone() {
                     self.toggle_pick(&name, cx);
                 }
@@ -1450,7 +1752,7 @@ impl Gui {
             "enter" if on_window => {
                 if let Some(name) = self.cursor.clone() {
                     if self.sel.as_ref() == Some(&name) {
-                        self.sel = None;
+                        self.close_details();
                         cx.notify();
                     } else {
                         self.select(&name, cx);
@@ -1461,11 +1763,16 @@ impl Gui {
         }
     }
 
-    /// Move the table's keyboard row, keeping open details on it.
+    /// Move the keyboard's row, keeping open details on it.
     fn move_cursor(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let names: Vec<String> = self.groups(cx).iter().flat_map(|(_, _, l)| l.iter().map(|(r, _)| r.name.clone())).collect();
+        let name = |(r, _): &(&Row, Stage)| r.name.clone();
+        let names: Vec<String> = if self.is_table(cx) {
+            self.groups(cx).iter().flat_map(|(_, _, l)| l.iter().map(name)).collect()
+        } else {
+            self.board_groups(cx).iter().flat_map(|(_, l)| l.iter().map(name)).collect()
+        };
         if names.is_empty() {
-            return;
+            return self.scroll_px(px(if down { 40. } else { -40. }), cx);
         }
         let at = self.cursor.as_ref().and_then(|c| names.iter().position(|n| n == c));
         let next = match (at, down) {
@@ -1486,9 +1793,9 @@ impl Gui {
 
     /// Scroll the activity log by `dy` (positive scrolls down).
     fn scroll_log(&mut self, dy: Pixels, cx: &mut Context<Self>) {
-        let max = self.log_scroll.max_offset().y;
-        let y = (self.log_scroll.offset().y - dy).clamp(-max, px(0.));
-        self.log_scroll.set_offset(point(px(0.), y));
+        let (list, max) = (self.log_scroll.clone(), self.log_scroll.max_offset().y);
+        let y = (self.heading(&list) - dy).clamp(-max, px(0.));
+        self.glide_to(&list, y, cx);
         // Scrolling by hand means following no particular entry.
         if dy > px(0.) && y == -max {
             self.log_focus = None;
@@ -1501,19 +1808,17 @@ impl Gui {
         self.view == Page::Activity && !self.is_table(cx)
     }
 
-    /// Up and Down move through the table, or scroll the page.
+    /// Up and Down move through the apps, or scroll the page.
     fn on_line(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
         let searching = self.search.read(cx).focus_handle(cx).contains_focused(window, cx);
-        if self.confirm_restart || (self.typing(window, cx) && !searching) {
+        if self.question.is_some() || (self.typing(window, cx) && !searching) {
             return cx.propagate();
         }
         let step = if down { 40. } else { -40. };
-        if self.is_table(cx) {
+        if self.is_table(cx) || (self.view == Page::Updates && !searching) {
             self.move_cursor(down, window, cx);
         } else if self.log_shown(cx) {
             self.scroll_log(px(step), cx);
-        } else if self.view == Page::Updates && !searching {
-            self.scroll_px(px(step), cx);
         } else {
             // The Add app form's choices use the arrows themselves.
             cx.propagate();
@@ -1543,10 +1848,60 @@ impl Gui {
     }
 
     fn scroll_px(&mut self, dy: Pixels, cx: &mut Context<Self>) {
-        let max = self.scroll.max_offset().y;
-        let y = (self.scroll.offset().y - dy).clamp(-max, px(0.));
-        self.scroll.set_offset(point(px(0.), y));
+        let (list, max) = (self.scroll.clone(), self.scroll.max_offset().y);
+        let y = (self.heading(&list) - dy).clamp(-max, px(0.));
+        self.glide_to(&list, y, cx);
         cx.notify();
+    }
+
+    // Both go on from the size on screen, which a small window holds down.
+    fn on_zoom_in(&mut self, _: &ZoomIn, window: &mut Window, cx: &mut Context<Self>) {
+        let now = ZOOM.get();
+        let next = next_zoom(now, true).min(most_zoom(window));
+        if next < now + 0.01 {
+            return self.say(format!("Zoom {:.0}% is the largest that fits", now * 100.), cx);
+        }
+        self.set_zoom(Some(next), cx);
+    }
+
+    fn on_zoom_out(&mut self, _: &ZoomOut, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_zoom(Some(next_zoom(ZOOM.get(), false)), cx);
+    }
+
+    fn on_zoom_reset(&mut self, _: &ZoomReset, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_zoom(None, cx);
+    }
+
+    /// The size asked for.
+    fn zoom(&self) -> f32 {
+        self.saved.zoom.filter(|z| z.is_finite()).unwrap_or(1.).clamp(0.75, 2.5)
+    }
+
+    fn set_zoom(&mut self, zoom: Option<f32>, cx: &mut Context<Self>) {
+        self.saved.zoom = zoom.filter(|z| *z != 1.);
+        self.store_saved();
+        self.say(format!("Zoom {:.0}%", self.zoom() * 100.), cx);
+    }
+
+    /// Draw at the size asked for, or as near as leaves the smallest layout room. Called while drawing.
+    fn apply_zoom(&mut self, window: &mut Window, cx: &mut App) {
+        let (zoom, was) = (self.zoom().min(most_zoom(window)), ZOOM.get());
+        let em = gpui_kit::px(16. * zoom);
+        // A change of theme sets its own size again.
+        if zoom == was && Theme::global(cx).font_size == em {
+            return;
+        }
+        ZOOM.set(zoom);
+        let theme = Theme::global_mut(cx);
+        theme.font_size = em;
+        theme.mono_font_size = gpui_kit::px(13. * zoom);
+        window.set_rem_size(em);
+        // What was on top stays there.
+        self.glide = None;
+        self.hold = None;
+        for list in [&self.scroll, &self.log_scroll] {
+            list.set_offset(point(px(0.), list.offset().y * (zoom / was)));
+        }
     }
 
     fn on_page_up(&mut self, _: &PageUp, _: &mut Window, cx: &mut Context<Self>) {
@@ -1570,6 +1925,11 @@ impl Gui {
     }
 }
 
+/// The largest zoom that leaves the smallest layout room in the window.
+fn most_zoom(window: &Window) -> f32 {
+    (window.viewport_size().width / gpui_kit::px(440.)).clamp(1., 2.5)
+}
+
 /// The table's "Next step", before a job or an action makes it more exact.
 fn next_step(s: Stage) -> &'static str {
     match s {
@@ -1577,8 +1937,9 @@ fn next_step(s: Stage) -> &'static str {
         Stage::Running => "Updating",
         Stage::Restart => "Restart to finish",
         Stage::Done => "Updated today",
+        Stage::Yourself => "Do it yourself",
         Stage::Waiting => "Waiting",
-        Stage::Choice => "Your decision",
+        Stage::Choice => "Boot risk",
         Stage::Manual => "Check it yourself",
         Stage::Broken => "Couldn't check",
         Stage::UpToDate => "Up to date",

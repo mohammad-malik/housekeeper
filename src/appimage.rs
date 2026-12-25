@@ -91,7 +91,7 @@ fn cache_dir() -> PathBuf {
 
 fn read(path: &Path, inner: &str) -> Result<Vec<u8>, String> {
     if !have("7z") {
-        return Err("7z isn't installed, so upcheck can't look inside AppImages".into());
+        return Err("7z isn't installed, so Housekeeper can't look inside AppImages".into());
     }
     let p = path.to_str().ok_or("path is not valid UTF-8")?;
     let data = run_bytes(60, "7z", &["e", "-so", p, inner])?;
@@ -105,7 +105,7 @@ fn read(path: &Path, inner: &str) -> Result<Vec<u8>, String> {
 /// a cut-off or corrupted file can still start like an AppImage.
 pub fn validate(path: &Path) -> Result<(), String> {
     if !have("7z") {
-        return Err("7z isn't installed, so upcheck can't check the download".into());
+        return Err("7z isn't installed, so Housekeeper can't check the download".into());
     }
     let p = path.to_str().ok_or("path is not valid UTF-8")?;
     // One pass: `7z t` names the archive type it found (as `7z l` does) and reads every file back.
@@ -269,7 +269,7 @@ struct Entry<'a> {
 fn list(path: &Path) -> Result<String, String> {
     let p = path.to_str().ok_or("path is not valid UTF-8")?;
     if !have("7z") {
-        return Err("7z isn't installed, so upcheck can't look inside AppImages".into());
+        return Err("7z isn't installed, so Housekeeper can't look inside AppImages".into());
     }
     let listing = String::from_utf8_lossy(&run_bytes(60, "7z", &["l", "-slt", p])?).into_owned();
     image_type_ok(&listing)?;
@@ -535,7 +535,7 @@ mod tests {
     }
 
     fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("upcheck-appimage-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("housekeeper-appimage-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

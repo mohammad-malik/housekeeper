@@ -46,7 +46,7 @@ fn launcher(text: &str) -> Option<Launcher> {
 }
 
 /// The program an `Exec=` line starts, past `env` and its settings.
-fn exec_program(exec: &str) -> Option<String> {
+pub fn exec_program(exec: &str) -> Option<String> {
     let mut rest = exec.trim();
     loop {
         let (word, tail) = match rest.strip_prefix('"') {
@@ -61,7 +61,7 @@ fn exec_program(exec: &str) -> Option<String> {
     }
 }
 
-fn is_appimage(p: &Path) -> bool {
+pub fn is_appimage(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("appimage"))
 }
 
@@ -85,12 +85,12 @@ pub fn unknown_programs(apps: &[App]) -> Vec<Row> {
         .chain(bin)
         .filter_map(|l| {
             let real = l.program.canonicalize().ok()?;
-            let mine = own.as_ref() == Some(&real) || real.file_name().is_some_and(|n| n == "upcheck");
+            let mine = own.as_ref() == Some(&real) || real.file_name().is_some_and(|n| n == "housekeeper");
             // Outside the home folder the system image, Homebrew or Flatpak look after it.
             let covered = mine || is_appimage(&real) || !real.starts_with(home().canonicalize().ok()?) || is_claimed(&real, &claimed);
             (!covered && is_program(&real) && seen.insert(real.clone())).then(|| {
                 let mut row = Row::new(l.name, "app").note(format!(
-                    "Installed by hand at {}. upcheck doesn't know where its updates come from. Add it to sources.toml with its GitHub repo or website.",
+                    "Installed by hand at {}. Housekeeper doesn't know where its updates come from. Add it to sources.toml with its GitHub repo or website.",
                     real.display()
                 ));
                 row.status = Status::NoSource;
@@ -113,7 +113,8 @@ fn is_program(p: &Path) -> bool {
 
 // ── Podman containers ─────────────────────────────────────────────────────────
 
-/// Containers made from a registry image, one row each (not Distrobox or Toolbx ones).
+/// Containers you keep running that were made from a registry image, one row each (not Distrobox
+/// or Toolbx ones). One that never starts by itself is a test or part of a project, not an app.
 pub fn containers() -> Vec<Row> {
     if !have("podman") {
         return vec![];
@@ -124,8 +125,13 @@ pub fn containers() -> Vec<Row> {
         Ok(_) => return vec![],
         Err(e) => return vec![Row::error("Containers", "container", e)],
     };
+    let kept = ["--filter", "restart-policy=always", "--filter", "restart-policy=unless-stopped"];
+    let kept = match run(20, "podman", &[&["ps", "-a", "--no-trunc", "--format", "{{.ID}}"][..], &kept].concat()) {
+        Ok(ids) => ids,
+        Err(e) => return vec![Row::error("Containers", "container", e)],
+    };
     std::thread::scope(|s| {
-        let jobs: Vec<_> = list.iter().filter_map(app_container).map(|c| s.spawn(move || container(&c))).collect();
+        let jobs: Vec<_> = list.iter().filter(|c| is_kept(c, &kept)).filter_map(app_container).map(|c| s.spawn(move || container(&c))).collect();
         jobs.into_iter().filter_map(|j| j.join().ok()).collect()
     })
 }
@@ -136,6 +142,11 @@ struct Container {
     image_id: String,
 }
 
+/// Does this container start by itself: by its restart policy (its id is in `kept`) or a systemd unit?
+fn is_kept(c: &Value, kept: &str) -> bool {
+    c["Labels"]["PODMAN_SYSTEMD_UNIT"].is_string() || c["Id"].as_str().is_some_and(|id| kept.lines().any(|k| k.trim() == id))
+}
+
 fn app_container(c: &Value) -> Option<Container> {
     let label = |k: &str| c["Labels"][k].as_str();
     if label("manager") == Some("distrobox") || label("com.github.containers.toolbox").is_some() || c["IsInfra"] == true {
@@ -143,7 +154,9 @@ fn app_container(c: &Value) -> Option<Container> {
     }
     let image = c["Image"].as_str()?.to_string();
     // Built here, or fixed to one digest: there is nothing newer to pull.
-    if image.is_empty() || image.starts_with("localhost/") || image.contains('@') {
+    // An image with no name is written as its id.
+    let id = image.len() >= 12 && image.bytes().all(|b| b.is_ascii_hexdigit());
+    if image.is_empty() || id || image.starts_with("localhost/") || image.contains('@') {
         return None;
     }
     Some(Container { name: c["Names"][0].as_str()?.to_string(), image, image_id: c["ImageID"].as_str().unwrap_or_default().to_string() })
@@ -210,8 +223,9 @@ fn firmware_rows(json: &str) -> Vec<Row> {
             row.status = Status::Update;
             if d["Plugin"] == "uefi_dbx" {
                 // Blocks old boot loaders: a computer with its own keys or a second system may not start after it.
-                row.note = Some("Secure Boot's list of blocked boot loaders. If you use rEFInd, your own keys or a second system, it can stop them from starting, so upcheck has no button for it.".into());
-                return Some(row.fix("When you are sure, run `fwupdmgr update` in a terminal."));
+                row.note = Some("Secure Boot's list of blocked boot loaders. If you use rEFInd, your own keys or a second system, it can stop them from starting, so Housekeeper has no button for it.".into());
+                // With its ID: on its own the command updates every device.
+                return Some(row.fix(format!("When you are sure, run `fwupdmgr update {}` in a terminal.", d["DeviceId"].as_str()?)));
             }
             Some(row.fix(format!("fwupdmgr update {}", d["DeviceId"].as_str()?)))
         })
@@ -371,12 +385,23 @@ mod tests {
     }
 
     #[test]
+    fn only_containers_that_start_by_themselves_are_apps() {
+        let c = |id: &str, labels: Value| serde_json::json!({"Id": id, "Names": ["x"], "Image": "docker.io/library/redis:7", "Labels": labels});
+        assert!(is_kept(&c("aa11", Value::Null), "bb22\naa11\n"));
+        assert!(!is_kept(&c("aa11", Value::Null), "bb22\n"), "a project's test database");
+        assert!(is_kept(&c("aa11", serde_json::json!({"PODMAN_SYSTEMD_UNIT": "web.service"})), ""));
+        let unnamed = serde_json::json!({"Names": ["mig"], "Image": "696ef925f118", "Labels": null});
+        assert!(app_container(&unnamed).is_none(), "an image with no name has nowhere to update from");
+    }
+
+    #[test]
     fn secure_boot_list_has_no_button() {
         let json = r#"{"Devices":[
             {"Name":"UEFI dbx","Plugin":"uefi_dbx","DeviceId":"1","Version":"1","Releases":[{"Version":"3"},{"Version":"2"}]},
             {"Name":"SSD","Plugin":"nvme","DeviceId":"2","Version":"1","Releases":[{"Version":"2"}]}]}"#;
         let rows = firmware_rows(json);
         assert_eq!((rows[0].latest.as_deref(), rows[0].action()), (Some("3"), Action::None));
+        assert!(rows[0].fix.as_deref().unwrap().contains("`fwupdmgr update 1`"), "the command names this device only");
         assert_eq!(rows[1].action(), Action::Terminal("fwupdmgr update 2".into()));
         assert_eq!(firmware_rows(r#"{"Devices":[]}"#)[0].status, Status::UpToDate);
     }

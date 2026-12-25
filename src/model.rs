@@ -25,6 +25,9 @@ pub struct Row {
     /// A command or link that applies the update.
     pub fix: Option<String>,
     pub note: Option<String>,
+    /// A page that says what changed in the latest version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub news: Option<String>,
     /// The check ran but couldn't confirm everything (e.g. a container's package lists were stale):
     /// its updates are real, but more may be waiting. Counts as a failed check in the summary.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -32,6 +35,9 @@ pub struct Row {
     /// The app's icon file (PNG or SVG), for the window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<std::path::PathBuf>,
+    /// How to uninstall it; `None` when Housekeeper can't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove: Option<crate::remove::Removal>,
     /// The window's sidebar category; filled in by the window (see `category.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
@@ -47,8 +53,10 @@ impl Row {
             status: Status::Unknown,
             fix: None,
             note: None,
+            news: None,
             partial: false,
             icon: None,
+            remove: None,
             category: None,
         }
     }
@@ -82,7 +90,7 @@ impl Row {
             // never call it current or out of date.
             self.status = Status::Error;
             self.note = Some(format!(
-                "the latest version \"{}\" has no number, so upcheck can't tell whether it changed. \
+                "the latest version \"{}\" has no number, so Housekeeper can't tell whether it changed. \
                  If it is a build ID that changes with every release, track the app in sources.toml with `exact = true`.",
                 latest.trim()
             ));
@@ -110,6 +118,11 @@ impl Row {
     /// The update is already downloaded and only needs a restart (see `system::restart_text`).
     pub fn needs_restart(&self) -> bool {
         self.status == Status::Update && self.fix.as_deref().is_some_and(|f| f.starts_with("Restart the computer"))
+    }
+
+    /// Uninstalled already, but still here until a restart.
+    pub fn leaving(&self) -> bool {
+        self.needs_restart() && self.latest.is_none()
     }
 
     /// What a button for this row should do, worked out from its fix text.
@@ -160,8 +173,8 @@ mod tests {
 
     #[test]
     fn picks_actions() {
-        assert_eq!(with_fix("upcheck get demomusic"), Action::Run("upcheck get demomusic".into()));
-        let file = "upcheck get '/home/me/My Apps/App.AppImage'";
+        assert_eq!(with_fix("housekeeper get demomusic"), Action::Run("housekeeper get demomusic".into()));
+        let file = "housekeeper get '/home/me/My Apps/App.AppImage'";
         assert_eq!(with_fix(file), Action::Run(file.into()));
         assert_eq!(with_fix("flatpak update --user -y a.b"), Action::Run("flatpak update --user -y a.b".into()));
         assert_eq!(with_fix("ujust update"), Action::Terminal("ujust update".into()));

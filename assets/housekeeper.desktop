@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Housekeeper
+GenericName=Update and Uninstall Apps
+Comment=Update and uninstall every app on this computer
+Keywords=housekeeper;upcheck;update;updates;upgrade;uninstall;remove;appimage;flatpak;
+Exec=housekeeper gui
+Icon=housekeeper
+Terminal=false
+StartupWMClass=housekeeper
+Categories=System;

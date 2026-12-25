@@ -185,7 +185,7 @@ pub fn pipe(prog: &str, input: Vec<u8>) -> Result<Vec<u8>, String> {
     run_input(60, prog, &["-dc"], input)
 }
 
-pub const UA: &str = "upcheck/0.1 (update checker)";
+pub const UA: &str = "housekeeper/0.1 (update checker)";
 
 /// Shared async runtime for the pooled HTTP/2 client.
 pub fn http_runtime() -> &'static tokio::runtime::Runtime {
@@ -456,6 +456,54 @@ pub fn final_url_until(url: &str, stop: impl Fn(&str) -> bool) -> Result<String,
     })
 }
 
+/// Names a file: when it appears while a download runs, the download stops. Set by the window,
+/// which also gets progress as text then.
+pub const STOP_ENV: &str = "HOUSEKEEPER_STOP_FILE";
+/// Printed when that happened.
+pub const STOPPED: &str = "Stopped before anything was changed.";
+
+/// Ends the program when the window asks, but only while a download runs: nothing has been
+/// replaced by then. Once `finish` says true, a later request does nothing.
+struct StopWatch(std::sync::Arc<std::sync::atomic::AtomicU8>);
+
+impl StopWatch {
+    fn start(file: PathBuf, dest: PathBuf) -> StopWatch {
+        use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+        let state = std::sync::Arc::new(AtomicU8::new(0));
+        let seen = state.clone();
+        std::thread::spawn(move || {
+            while seen.load(SeqCst) == 0 {
+                if file.exists() {
+                    // Only one of this and `finish` wins.
+                    if seen.compare_exchange(0, 1, SeqCst, SeqCst).is_ok() {
+                        let _ = std::fs::remove_file(&dest);
+                        if let Some(dir) = dest.parent() {
+                            // Only an empty folder goes.
+                            let _ = std::fs::remove_dir(dir);
+                        }
+                        println!("\n{STOPPED}");
+                        std::process::exit(130);
+                    }
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        });
+        StopWatch(state)
+    }
+
+    /// The download is over: from here the update runs to its end. Never returns when it was stopped.
+    fn finish(self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.0.compare_exchange(0, 2, SeqCst, SeqCst).is_err() {
+            // The other thread is ending the program.
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+    }
+}
+
 /// Download a URL to a file, hashing its SHA-256 on the fly in a single streaming pass.
 /// Gives up if the transfer stalls (no bytes for 60s) instead of hanging.
 pub fn download_to_with_sha256(url: &str, dest: &Path) -> Result<String, String> {
@@ -465,8 +513,10 @@ pub fn download_to_with_sha256(url: &str, dest: &Path) -> Result<String, String>
     let url_s = url.to_string();
     let dest = dest.to_path_buf();
     let tty = std::io::stderr().is_terminal();
+    let window = std::env::var_os(STOP_ENV).map(PathBuf::from);
+    let watch = window.clone().map(|file| StopWatch::start(file, dest.clone()));
 
-    http_runtime().block_on(async move {
+    let result = http_runtime().block_on(async move {
         let resp = http_download_client()
             .get(&url_s)
             .send()
@@ -492,7 +542,18 @@ pub fn download_to_with_sha256(url: &str, dest: &Path) -> Result<String, String>
             writer.write_all(&chunk).map_err(|e| format!("{}: {e}", dest.display()))?;
             hasher.update(&chunk);
             downloaded += chunk.len() as u64;
-            if tty {
+            if window.is_some() {
+                // One line, rewritten, as in a terminal.
+                let pct = total.filter(|&t| t > 0).map_or(downloaded / 1_000_000, |t| (downloaded.saturating_mul(100) / t).min(100));
+                if pct != last_pct {
+                    last_pct = pct;
+                    let mb = downloaded as f64 / 1e6;
+                    let _ = match total.filter(|&t| t > 0) {
+                        Some(t) => write!(std::io::stderr(), "\rDownloading {mb:.1} of {:.1} MB, {pct}%", t as f64 / 1e6),
+                        None => write!(std::io::stderr(), "\rDownloading {mb:.0} MB"),
+                    };
+                }
+            } else if tty {
                 if let Some(t) = total.filter(|&t| t > 0) {
                     let pct = (downloaded.saturating_mul(100) / t).min(100);
                     if pct != last_pct {
@@ -503,19 +564,23 @@ pub fn download_to_with_sha256(url: &str, dest: &Path) -> Result<String, String>
                 }
             }
         }
-        if tty && last_pct <= 100 {
+        if (tty || window.is_some()) && last_pct != 101 {
             let _ = writeln!(std::io::stderr());
         }
         writer.flush().map_err(|e| format!("{}: {e}", dest.display()))?;
         let digest = hasher.finalize();
         Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
-    })
+    });
+    if let Some(w) = watch {
+        w.finish();
+    }
+    result
 }
 
 /// Can files be created in `dir`? Checked before a long download.
 pub fn writable_dir(dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
-    let probe = dir.join(format!(".upcheck-probe-{}", std::process::id()));
+    let probe = dir.join(format!(".housekeeper-probe-{}", std::process::id()));
     std::fs::File::create(&probe).map_err(|e| format!("can't write to {}: {e}", dir.display()))?;
     let _ = std::fs::remove_file(&probe);
     Ok(())
@@ -849,11 +914,11 @@ mod tests {
         use flate2::write::GzEncoder;
         use flate2::Compression;
         let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
-        enc.write_all(b"hello lightning fast upcheck").unwrap();
+        enc.write_all(b"hello lightning fast housekeeper").unwrap();
         let gz = enc.finish().unwrap();
-        assert_eq!(pipe("gzip", gz).unwrap(), b"hello lightning fast upcheck");
+        assert_eq!(pipe("gzip", gz).unwrap(), b"hello lightning fast housekeeper");
 
-        let p = std::env::temp_dir().join(format!("upcheck-sha-test-{}", std::process::id()));
+        let p = std::env::temp_dir().join(format!("housekeeper-sha-test-{}", std::process::id()));
         std::fs::write(&p, b"abc").unwrap();
         assert_eq!(sha256(&p).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         let _ = std::fs::remove_file(&p);
