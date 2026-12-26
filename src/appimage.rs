@@ -445,7 +445,7 @@ fn read_info(path: &Path) -> Info {
         }
     }
 
-    // 3. Fall back to a version in the file name, e.g. "DemoApp-0.2.50-linux-x64.AppImage".
+    // 3. Fall back to a version in the file name, e.g. "Example-0.2.50-linux-x64.AppImage".
     if info.version.is_none() {
         info.version = name_version(path);
         info.version_from_name = info.version.is_some();
@@ -489,15 +489,15 @@ mod tests {
 
     #[test]
     fn finds_versions_in_names() {
-        assert_eq!(version_in_name("DemoApp-0.2.50-linux-x64.AppImage").as_deref(), Some("0.2.50"));
-        assert_eq!(version_in_name("demomusic-0.18.0-x86_64.AppImage").as_deref(), Some("0.18.0"));
-        assert_eq!(version_in_name("DemoLauncher_v0.2.4_linux.AppImage").as_deref(), Some("0.2.4"));
+        assert_eq!(version_in_name("Example-0.2.50-linux-x64.AppImage").as_deref(), Some("0.2.50"));
+        assert_eq!(version_in_name("example-0.18.0-x86_64.AppImage").as_deref(), Some("0.18.0"));
+        assert_eq!(version_in_name("LongExampleName_v0.2.4_linux.AppImage").as_deref(), Some("0.2.4"));
         assert_eq!(version_in_name("T3-Code-x86_64.AppImage"), None);
     }
 
     #[test]
     fn matches_whole_versions_only() {
-        assert!(contains_version(b"demopalette v0.31.0 (commit abc)", b"0.31.0"));
+        assert!(contains_version(b"example v0.31.0 (commit abc)", b"0.31.0"));
         assert!(contains_version(b"0.31.0", b"0.31.0"));
         assert!(!contains_version(b"v10.31.0 ", b"0.31.0"));
         assert!(!contains_version(b"v0.31.01 ", b"0.31.0"));
@@ -590,7 +590,7 @@ mod tests {
 
     #[test]
     fn finds_the_installed_build_shaped_like_the_latest() {
-        let data = b"lib 0.103.17 x\0INFO Epic 0.131.0+g4f9ec1e \0v=0.131.0+g4f9ec1e;0.131.0+g4f9ec1ebinary\0";
+        let data = b"lib 0.103.17 x\0INFO Example 0.131.0+g4f9ec1e \0v=0.131.0+g4f9ec1e;0.131.0+g4f9ec1ebinary\0";
         assert_eq!(like(data, "0.132.0+g6db2b82").as_deref(), Some("0.131.0+g4f9ec1e"));
         // A bare version could be anything's, and a different shape doesn't count.
         assert_eq!(like(data, "0.132.0"), None);
@@ -608,11 +608,11 @@ mod tests {
 
     #[test]
     fn reads_symlinks_in_listing() {
-        let listing = "Path = epic.desktop\nFolder = -\nMode = lrwxrwxrwx\n\nPath = epic.png\nMode = -rw-r--r--\n";
+        let listing = "Path = example.desktop\nFolder = -\nMode = lrwxrwxrwx\n\nPath = example.png\nMode = -rw-r--r--\n";
         let e = entries(listing);
         assert_eq!(e.len(), 2);
         assert!(e[0].symlink && !e[1].symlink);
-        assert_eq!(resolve("", "usr/share/applications/epic.desktop").as_deref(), Some("usr/share/applications/epic.desktop"));
+        assert_eq!(resolve("", "usr/share/applications/example.desktop").as_deref(), Some("usr/share/applications/example.desktop"));
         assert_eq!(resolve("usr/bin", "../lib/x").as_deref(), Some("usr/lib/x"));
         assert_eq!(resolve("", "/usr/x").as_deref(), Some("usr/x"));
         assert_eq!(resolve("", "../x"), None);
@@ -620,9 +620,9 @@ mod tests {
 
     #[test]
     fn reads_desktop_entry_only() {
-        let text = "[Desktop Entry]\nName=DemoPalette\nName[de]=X\nX-AppImage-Version=\n[Desktop Action new]\nName=New window\n";
-        assert_eq!(desktop_fields(text), (Some("DemoPalette".into()), None));
-        let text = "[Desktop Entry]\nName = Epic\nX-AppImage-Version=1.2.3\n";
-        assert_eq!(desktop_fields(text), (Some("Epic".into()), Some("1.2.3".into())));
+        let text = "[Desktop Entry]\nName=Example\nName[de]=X\nX-AppImage-Version=\n[Desktop Action new]\nName=New window\n";
+        assert_eq!(desktop_fields(text), (Some("Example".into()), None));
+        let text = "[Desktop Entry]\nName = Spaced\nX-AppImage-Version=1.2.3\n";
+        assert_eq!(desktop_fields(text), (Some("Spaced".into()), Some("1.2.3".into())));
     }
 }

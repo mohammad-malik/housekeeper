@@ -271,6 +271,6 @@ mod tests {
         assert_eq!(own.command(Some(Path::new("/h/.var/app/org.a.B"))), "flatpak uninstall --user -y org.a.B && gio trash /h/.var/app/org.a.B");
         let a = Removal::AppImage { path: "/h/It's here.AppImage".into() };
         assert_eq!(a.command(None), r"housekeeper uninstall --yes '/h/It'\''s here.AppImage'");
-        assert_eq!(Removal::Rpm { package: "warp-terminal".into() }.command(None), "rpm-ostree uninstall warp-terminal");
+        assert_eq!(Removal::Rpm { package: "example-terminal".into() }.command(None), "rpm-ostree uninstall example-terminal");
     }
 }

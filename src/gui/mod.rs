@@ -554,15 +554,15 @@ impl Gui {
             Some("activity") => gui.view = Page::Activity,
             Some("details") => {
                 gui.view = Page::All;
-                gui.sel = Some("DemoMusic".into());
+                gui.sel = Some("VLC".into());
                 gui.cursor = gui.sel.clone();
             }
             // The keyboard's row, ticked rows, and a held back app's details.
             Some("cursor") => gui.cursor = Some("Firefox".into()),
             Some("ticked") => {
                 gui.view = Page::All;
-                gui.picks = ["Firefox", "DemoMusic"].map(String::from).into();
-                gui.cursor = Some("DemoMusic".into());
+                gui.picks = ["Firefox", "VLC"].map(String::from).into();
+                gui.cursor = Some("VLC".into());
             }
             Some("held") => {
                 gui.sel = Some("UEFI dbx".into());
@@ -854,7 +854,7 @@ impl Gui {
                         self.save_cache();
                         if matches!(self.demo.as_deref(), Some("states" | "log")) && self.log.is_empty() {
                             demo::preset(&mut self.jobs, &mut self.log);
-                            self.live.insert("DemoMusic".into(), "Downloading 12.6 of 20.1 MB, 62%".into());
+                            self.live.insert("VLC".into(), "Downloading 12.6 of 20.1 MB, 62%".into());
                             // `=log` shows the window as "Show log" on the failed row leaves it.
                             if self.demo.as_deref() == Some("log") {
                                 let failed = self.jobs.iter().find_map(|(n, j)| match j {

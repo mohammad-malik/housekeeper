@@ -209,7 +209,7 @@ fn version_at(v: &serde_json::Value, url: &str, pointer: &str) -> Result<String,
     match v.pointer(pointer) {
         Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Ok(s.trim().to_string()),
         Some(serde_json::Value::Number(n)) => Ok(n.to_string()),
-        // A version as a list of parts, e.g. Discord's "host_version": [2, 0, 101081].
+        // A version as a list of parts, e.g. "host_version": [2, 0, 101081].
         Some(serde_json::Value::Array(parts)) if !parts.is_empty() && parts.iter().all(|p| p.is_u64()) => {
             Ok(parts.iter().map(|p| p.to_string()).collect::<Vec<_>>().join("."))
         }
@@ -579,7 +579,7 @@ mod tests {
 
     #[test]
     fn reads_attributes() {
-        let xml = r#"<package type="rpm"><name>warp</name><version epoch="0" ver="v0.2026" rel="1"/></package>"#;
+        let xml = r#"<package type="rpm"><name>example</name><version epoch="0" ver="v0.2026" rel="1"/></package>"#;
         assert_eq!(attr(xml, "version", "ver").as_deref(), Some("v0.2026"));
         // `ver="` must not match inside `server="`.
         let xml = r#"<version server="x" ver="1.0" rel="1"/>"#;
@@ -589,14 +589,14 @@ mod tests {
     #[test]
     fn picks_newest_for_this_arch() {
         let xml = r#"<metadata>
-<package type="rpm"><name>warp-terminal</name><arch>aarch64</arch><version epoch="0" ver="0.2026.12.09" rel="1"/></package>
-<package type="rpm"><name>warp-terminal</name><arch>x86_64</arch><version epoch="0" ver="0.2026.12.02" rel="1"/></package>
-<package type="rpm"><name>warp-terminal</name><arch>x86_64</arch><version epoch="0" ver="0.2026.12.02" rel="2"/></package>
-<package type="rpm"><name>warp-terminal-preview</name><arch>x86_64</arch><version epoch="0" ver="9.9" rel="1"/></package>
+<package type="rpm"><name>example-terminal</name><arch>aarch64</arch><version epoch="0" ver="0.2026.12.09" rel="1"/></package>
+<package type="rpm"><name>example-terminal</name><arch>x86_64</arch><version epoch="0" ver="0.2026.12.02" rel="1"/></package>
+<package type="rpm"><name>example-terminal</name><arch>x86_64</arch><version epoch="0" ver="0.2026.12.02" rel="2"/></package>
+<package type="rpm"><name>example-terminal-preview</name><arch>x86_64</arch><version epoch="0" ver="9.9" rel="1"/></package>
 </metadata>"#;
-        assert_eq!(newest_in_primary(xml, "warp-terminal", "x86_64").as_deref(), Some("0.2026.12.02-2"));
-        assert_eq!(newest_in_primary(xml, "warp-terminal", "aarch64").as_deref(), Some("0.2026.12.09-1"));
-        assert_eq!(newest_in_primary(xml, "chatgpt", "x86_64"), None);
+        assert_eq!(newest_in_primary(xml, "example-terminal", "x86_64").as_deref(), Some("0.2026.12.02-2"));
+        assert_eq!(newest_in_primary(xml, "example-terminal", "aarch64").as_deref(), Some("0.2026.12.09-1"));
+        assert_eq!(newest_in_primary(xml, "example-editor", "x86_64"), None);
     }
 
     #[test]
@@ -632,7 +632,7 @@ mod tests {
 
     #[test]
     fn reads_tags_from_redirects() {
-        assert_eq!(raw_tag("https://github.com/demoapps/demomusic/releases/tag/v0.18.0"), Some("v0.18.0"));
+        assert_eq!(raw_tag("https://github.com/example/app/releases/tag/v0.18.0"), Some("v0.18.0"));
         assert_eq!(raw_tag("https://github.com/o/r/releases/tag/v1.2%2Bb3?x=1"), Some("v1.2%2Bb3"));
         assert_eq!(decode("v1.2%2Bb3"), "v1.2+b3");
         assert_eq!(raw_tag("https://github.com/o/r/releases"), None);

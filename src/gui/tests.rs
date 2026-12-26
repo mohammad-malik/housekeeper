@@ -259,7 +259,7 @@ fn show_log_opens_activity_at_the_failure(cx: &mut TestAppContext) {
 fn a_finished_job_leaves_the_page_alone(cx: &mut TestAppContext) {
     let (window, gui) = open_demo("states", None, cx);
     with(&window, &gui, cx, |g, _, cx| {
-        g.receive(Msg::JobDone { name: "DemoMusic".into(), ok: true, output: "done".into() }, cx);
+        g.receive(Msg::JobDone { name: "VLC".into(), ok: true, output: "done".into() }, cx);
     });
     assert_eq!(page(&gui, cx), Page::Updates);
     assert_eq!(gui.read_with(cx, |g, _| g.log_scroll.offset().y), px(0.), "nothing scrolled a log nobody is looking at");
@@ -324,12 +324,12 @@ fn a_new_log_entry_shows_on_top(cx: &mut TestAppContext) {
     long_log(&window, &gui, cx);
     click(&window, "nav-Activity", cx);
     with(&window, &gui, cx, |g, _, cx| {
-        g.receive(Msg::JobDone { name: "DemoMusic".into(), ok: true, output: "one\ntwo".into() }, cx);
+        g.receive(Msg::JobDone { name: "VLC".into(), ok: true, output: "one\ntwo".into() }, cx);
     });
     frames(&window, cx);
     gui.read_with(cx, |g, _| {
         assert_eq!(g.log_scroll.offset().y, px(0.), "the top stays in view");
-        assert_eq!(g.log.last().unwrap().2, "DemoMusic updated from 0.17.3 to 0.18.0", "with its versions, and without what it printed");
+        assert_eq!(g.log.last().unwrap().2, "VLC updated from 3.0.20 to 3.0.21", "with its versions, and without what it printed");
     });
 }
 
@@ -374,7 +374,7 @@ fn the_log_keeps_its_place_while_read(cx: &mut TestAppContext) {
     let left = |cx: &mut TestAppContext| gui.read_with(cx, |g, _| (g.log_scroll.max_offset().y + g.log_scroll.offset().y, g.log_scroll.max_offset().y));
     let (before, max) = left(cx);
     with(&window, &gui, cx, |g, _, cx| {
-        g.receive(Msg::JobDone { name: "DemoMusic".into(), ok: false, output: "one\ntwo\nthree\nfour".into() }, cx);
+        g.receive(Msg::JobDone { name: "VLC".into(), ok: false, output: "one\ntwo\nthree\nfour".into() }, cx);
     });
     frames(&window, cx);
     frames(&window, cx);
@@ -532,7 +532,7 @@ fn a_focused_row_that_goes_away_hands_back_the_keys(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn can_queue_another_update_while_one_is_running(cx: &mut TestAppContext) {
     let (window, gui) = open(cx);
-    click(&window, "act-DemoMusic", cx);
+    click(&window, "act-VLC", cx);
     assert!(gui.read_with(cx, |g, _| g.busy()), "first update started");
     assert_eq!(gui.read_with(cx, |g, _| g.jobs.len()), 1);
     // Clicking a second app while the first is active queues/starts it immediately instead of blocking.
@@ -583,13 +583,13 @@ fn the_table_works_by_keyboard(cx: &mut TestAppContext) {
         assert!(row.top() >= list.top() && row.bottom() <= list.bottom(), "the row is in view");
     });
 
-    with(&window, &gui, cx, |g, _, _| g.cursor = Some("DemoMusic".into()));
+    with(&window, &gui, cx, |g, _, _| g.cursor = Some("VLC".into()));
     press(&window, "space", cx);
-    assert!(gui.read_with(cx, |g, _| g.picks.contains("DemoMusic")), "Space ticks the row");
+    assert!(gui.read_with(cx, |g, _| g.picks.contains("VLC")), "Space ticks the row");
     assert!(has(&window, "update-picked", cx), "the bar for ticked rows shows");
     press(&window, "u", cx);
     gui.read_with(cx, |g, _| {
-        assert!(g.jobs.get("DemoMusic").is_some_and(Job::active), "U updates it");
+        assert!(g.jobs.get("VLC").is_some_and(Job::active), "U updates it");
         assert_eq!(g.jobs.len(), 1, "and nothing else");
         assert!(g.picks.is_empty());
     });
@@ -600,7 +600,7 @@ fn u_starts_nothing_on_a_row_without_an_update(cx: &mut TestAppContext) {
     let (window, gui) = open(cx);
     click(&window, "nav-All apps", cx);
     // Up to date, held back, and needing a restart.
-    for name in ["Steam", "UEFI dbx", "Chat Nightly", "Warp", "Some Repo App"] {
+    for name in ["Steam", "UEFI dbx", "Example Chat", "Example Terminal", "Some Repo App"] {
         with(&window, &gui, cx, |g, _, _| g.cursor = Some(name.into()));
         press(&window, "u", cx);
         assert!(gui.read_with(cx, |g, _| g.jobs.is_empty()), "{name}");
@@ -612,10 +612,10 @@ fn slash_searches_and_escape_clears(cx: &mut TestAppContext) {
     let (window, gui) = open(cx);
     press(&window, "/", cx);
     assert!(state(&window, &gui, cx).1, "/ puts the cursor in the search field");
-    cx.update_window(window.into(), |_, window, cx| window.input("spotifa", cx)).unwrap();
+    cx.update_window(window.into(), |_, window, cx| window.input("vl", cx)).unwrap();
     frames(&window, cx);
     let names = |cx: &mut TestAppContext| gui.read_with(cx, |g, cx| (g.query(cx), g.shown(cx).len()));
-    assert_eq!(names(cx), ("spotifa".into(), 1));
+    assert_eq!(names(cx), ("vl".into(), 1));
     // Keys typed into the field are text, not shortcuts.
     press(&window, "u", cx);
     assert!(gui.read_with(cx, |g, _| g.jobs.is_empty()));
@@ -634,7 +634,7 @@ fn a_category_page_updates_only_its_own_apps(cx: &mut TestAppContext) {
         let l: Vec<String> = g.shown(cx).iter().map(|(r, _)| r.name.clone()).collect();
         (l, g.rows.len())
     });
-    assert!(shown.contains(&"DemoMusic".to_string()) && shown.len() < all, "{shown:?}");
+    assert!(shown.contains(&"VLC".to_string()) && shown.len() < all, "{shown:?}");
     click(&window, "update-all", cx);
     gui.read_with(cx, |g, _| assert!(!g.jobs.is_empty() && g.jobs.keys().all(|n| shown.contains(n)), "{:?}", g.jobs.keys()));
 }
@@ -642,9 +642,9 @@ fn a_category_page_updates_only_its_own_apps(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn moving_an_app_changes_its_category(cx: &mut TestAppContext) {
     let (window, gui) = open(cx);
-    let of = |cx: &mut TestAppContext| gui.read_with(cx, |g, _| g.category(g.rows.iter().find(|r| r.name == "DemoMusic").unwrap()));
+    let of = |cx: &mut TestAppContext| gui.read_with(cx, |g, _| g.category(g.rows.iter().find(|r| r.name == "VLC").unwrap()));
     assert_eq!(crate::category::ALL[of(cx)], "Media");
-    with(&window, &gui, cx, |g, _, cx| g.set_category("DemoMusic", 0, cx));
+    with(&window, &gui, cx, |g, _, cx| g.set_category("VLC", 0, cx));
     assert_eq!(of(cx), 0);
 }
 
@@ -666,7 +666,7 @@ fn a_skipped_version_leaves_update_all(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn held_back_apps_get_no_install_button(cx: &mut TestAppContext) {
     let (window, gui) = open(cx);
-    for name in ["UEFI dbx", "Chat Nightly"] {
+    for name in ["UEFI dbx", "Example Chat"] {
         assert!(gui.read_with(cx, |g, cx| !g.background(&g.shown(cx)).iter().any(|w| w.name == name)), "Update all leaves {name} out");
         let details: &'static str = Box::leak(format!("detail-{name}").into_boxed_str());
         click(&window, Box::leak(format!("act-{name}").into_boxed_str()), cx);
@@ -691,7 +691,7 @@ fn restart_asks_first(cx: &mut TestAppContext) {
     assert!(gui.read_with(cx, |g, _| g.question.is_none() && g.toast.is_none()), "Enter means Later");
     // While updates run there is no restarting.
     with(&window, &gui, cx, |g, _, _| {
-        g.jobs.insert("DemoMusic".into(), Job::Running);
+        g.jobs.insert("VLC".into(), Job::Running);
     });
     click(&window, "restart", cx);
     assert!(gui.read_with(cx, |g, _| g.question.is_none()), "the button is off while updates run");
@@ -703,7 +703,7 @@ fn a_waiting_update_can_be_cancelled(cx: &mut TestAppContext) {
     // Same package manager, so the second and third wait for the first.
     with(&window, &gui, cx, |g, window, cx| {
         let work = |n: &str| Work { name: n.into(), cmd: format!("flatpak update --user -y {n}"), admin: false };
-        g.start_jobs(vec![work("Firefox"), work("DemoMusic"), work("Broken Example")], window, cx);
+        g.start_jobs(vec![work("Firefox"), work("VLC"), work("Broken Example")], window, cx);
     });
     assert!(gui.read_with(cx, |g, _| g.jobs.get("Broken Example").is_some_and(Job::active)));
     with(&window, &gui, cx, |g, _, cx| g.cancel_job("Broken Example", cx));
@@ -782,9 +782,9 @@ fn buttons_stay_put_while_updates_run(cx: &mut TestAppContext) {
     for p in [Page::Updates, Page::All] {
         let (window, gui) = open_demo("1", Some(size(px(1280.), px(1200.))), cx);
         with(&window, &gui, cx, |g, window, cx| g.set_page(p, window, cx));
-        let place = |cx: &mut TestAppContext| cx.update_window(window.into(), |_, window, _| window.find("act-DemoMusic").bounds()).unwrap();
+        let place = |cx: &mut TestAppContext| cx.update_window(window.into(), |_, window, _| window.find("act-VLC").bounds()).unwrap();
         let before = place(cx);
-        // Firefox is listed above DemoMusic: it starts, then finishes while another still runs.
+        // Firefox is listed above VLC: it starts, then finishes while another still runs.
         with(&window, &gui, cx, |g, _, cx| {
             g.jobs.insert("Firefox".into(), Job::Running);
             cx.notify();
@@ -808,7 +808,7 @@ fn full_page_details_give_the_list_back_where_it_was(cx: &mut TestAppContext) {
     let before = at(cx);
     assert!(before < px(0.), "the list scrolled");
     with(&window, &gui, cx, |g, _, cx| g.select("Steam", cx));
-    assert!(has(&window, "close-details", cx) && !has(&window, "act-DemoMusic", cx), "only the details show");
+    assert!(has(&window, "close-details", cx) && !has(&window, "act-VLC", cx), "only the details show");
     press(&window, "escape", cx);
     assert!(!has(&window, "close-details", cx));
     assert_eq!(at(cx), before);
@@ -897,11 +897,11 @@ fn only_what_update_can_install_has_a_tick_box(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_running_update_shows_what_it_prints(cx: &mut TestAppContext) {
     let (window, gui) = open_demo("states", None, cx);
-    with(&window, &gui, cx, |g, _, cx| g.receive(Msg::JobLine { name: "DemoMusic".into(), line: "Writing objects".into() }, cx));
+    with(&window, &gui, cx, |g, _, cx| g.receive(Msg::JobLine { name: "VLC".into(), line: "Writing objects".into() }, cx));
     click(&window, "nav-Activity", cx);
-    gui.read_with(cx, |g, _| assert_eq!(g.running().iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["DemoMusic"]));
-    assert_eq!(gui.read_with(cx, |g, _| g.live.get("DemoMusic").cloned()).as_deref(), Some("Writing objects"));
-    with(&window, &gui, cx, |g, _, cx| g.receive(Msg::JobDone { name: "DemoMusic".into(), ok: true, output: String::new() }, cx));
+    gui.read_with(cx, |g, _| assert_eq!(g.running().iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["VLC"]));
+    assert_eq!(gui.read_with(cx, |g, _| g.live.get("VLC").cloned()).as_deref(), Some("Writing objects"));
+    with(&window, &gui, cx, |g, _, cx| g.receive(Msg::JobDone { name: "VLC".into(), ok: true, output: String::new() }, cx));
     assert!(gui.read_with(cx, |g, _| g.live.is_empty() && g.running().is_empty()), "it goes when the update ends");
 }
 
@@ -931,18 +931,18 @@ fn a_stopped_update_goes_back_to_ready(cx: &mut TestAppContext) {
     let (window, gui) = open_demo("states", None, cx);
     let log = gui.read_with(cx, |g, _| g.log.len());
     with(&window, &gui, cx, |g, _, cx| {
-        g.jobs.insert("DemoMusic".into(), Job::Running);
-        g.receive(Msg::JobLine { name: "DemoMusic".into(), line: "Downloading 1.0 of 2.0 MB, 50%".into() }, cx);
-        g.select("DemoMusic", cx);
+        g.jobs.insert("VLC".into(), Job::Running);
+        g.receive(Msg::JobLine { name: "VLC".into(), line: "Downloading 1.0 of 2.0 MB, 50%".into() }, cx);
+        g.select("VLC", cx);
     });
     assert!(has(&window, "stop-update", cx), "a download can be stopped");
-    with(&window, &gui, cx, |g, _, cx| g.receive(Msg::JobLine { name: "DemoMusic".into(), line: "Installing with Flatpak (user)...".into() }, cx));
+    with(&window, &gui, cx, |g, _, cx| g.receive(Msg::JobLine { name: "VLC".into(), line: "Installing with Flatpak (user)...".into() }, cx));
     assert!(!has(&window, "stop-update", cx), "an install runs to its end");
-    let output = format!("Downloading DemoMusic\n{}", crate::util::STOPPED);
-    with(&window, &gui, cx, |g, _, cx| g.receive(Msg::JobDone { name: "DemoMusic".into(), ok: false, output }, cx));
+    let output = format!("Downloading VLC\n{}", crate::util::STOPPED);
+    with(&window, &gui, cx, |g, _, cx| g.receive(Msg::JobDone { name: "VLC".into(), ok: false, output }, cx));
     gui.read_with(cx, |g, _| {
-        let row = g.rows.iter().find(|r| r.name == "DemoMusic").unwrap();
-        assert!(!g.jobs.contains_key("DemoMusic") && g.stage(row) == Stage::Ready);
+        let row = g.rows.iter().find(|r| r.name == "VLC").unwrap();
+        assert!(!g.jobs.contains_key("VLC") && g.stage(row) == Stage::Ready);
         assert_eq!(g.log.len(), log, "stopping is not a failure");
     });
 }
@@ -1034,7 +1034,7 @@ fn rows_slide_only_when_the_list_changes(cx: &mut TestAppContext) {
     with(&window, &gui, cx, |g, window, cx| g.set_page(Page::All, window, cx));
     cx.update(|cx| cx.set_reduce_motion(false));
     wait(&window, 1000, cx);
-    let top = |cx: &mut TestAppContext| gui.read_with(cx, |g, _| g.row_bounds.borrow()["row:DemoMusic"].top());
+    let top = |cx: &mut TestAppContext| gui.read_with(cx, |g, _| g.row_bounds.borrow()["row:VLC"].top());
     let before = top(cx);
     with(&window, &gui, cx, |g, _, cx| g.scroll_px(px(0.), cx));
     assert_eq!(top(cx), before);
@@ -1116,7 +1116,7 @@ fn an_uninstalled_app_leaves_the_list_and_a_failed_one_stays(cx: &mut TestAppCon
     let end = |name: &str, ok: bool, cx: &mut TestAppContext| {
         with(&window, &gui, cx, |g, window, cx| {
             // Another update still runs, so no check follows yet.
-            g.jobs.insert("DemoMusic".into(), Job::Running);
+            g.jobs.insert("VLC".into(), Job::Running);
             g.select(name, cx);
             g.ask_remove(name, window, cx);
             g.remove_now(window, cx);
@@ -1159,7 +1159,7 @@ fn an_app_being_uninstalled_stays_put_and_says_so(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn only_apps_get_an_uninstall_button(cx: &mut TestAppContext) {
     let (window, gui) = open(cx);
-    for (name, yes) in [("Steam", true), ("Broken Example", true), ("Warp", true), ("Bazzite system image", false), ("btop", false), ("DemoChat", false)] {
+    for (name, yes) in [("Steam", true), ("Broken Example", true), ("Example Terminal", true), ("Bazzite system image", false), ("btop", false), ("LocalSend", false)] {
         with(&window, &gui, cx, |g, _, cx| g.select(name, cx));
         assert_eq!(has(&window, "uninstall", cx), yes, "{name}");
     }

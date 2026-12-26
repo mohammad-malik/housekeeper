@@ -173,7 +173,7 @@ mod tests {
 
     #[test]
     fn picks_actions() {
-        assert_eq!(with_fix("housekeeper get demomusic"), Action::Run("housekeeper get demomusic".into()));
+        assert_eq!(with_fix("housekeeper get example"), Action::Run("housekeeper get example".into()));
         let file = "housekeeper get '/home/me/My Apps/App.AppImage'";
         assert_eq!(with_fix(file), Action::Run(file.into()));
         assert_eq!(with_fix("flatpak update --user -y a.b"), Action::Run("flatpak update --user -y a.b".into()));
@@ -184,7 +184,7 @@ mod tests {
         assert_eq!(with_fix("sudo dnf upgrade -y x"), Action::Admin("dnf upgrade -y x".into()));
         assert_eq!(with_fix("Restart the computer to finish installing 45.20261207."), Action::None);
         assert_eq!(
-            with_fix("Re-run the Nightly installer: https://github.com/a/b"),
+            with_fix("Re-run the installer: https://github.com/a/b"),
             Action::Open("https://github.com/a/b".into())
         );
         assert_eq!(with_fix("Open the app. If it doesn't, download: https://x.y/z."), Action::Open("https://x.y/z".into()));

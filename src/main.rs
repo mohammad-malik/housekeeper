@@ -40,7 +40,7 @@ USAGE
   housekeeper config        Show where the sources file is (created on first run)
   housekeeper --version     Show the version
 
-Put quotes around names with spaces: housekeeper mark 'Demo VPN' 1.1.3
+Put quotes around names with spaces: housekeeper mark 'My App' 1.2.3
 
 Niche apps (no auto-update, installed from a file, custom website) go in
 sources.toml. Set GITHUB_TOKEN to lift GitHub's limit of 60 API calls an hour
@@ -190,7 +190,7 @@ fn note_restart(rows: &mut [Row], staged: &system::StagedState, apps: &[App]) {
         if !staged.pending {
             continue;
         }
-        // The row shows versions without a leading "v" (Warp's RPM has one), so compare without it.
+        // The row shows versions without a leading "v" (some RPMs have one), so compare without it.
         // The version the next boot will have, when known exactly; else whether the package changed.
         let ready = match (&staged.staged_versions, r.latest.as_deref()) {
             (Some(versions), Some(latest)) => versions.get(pkg).is_some_and(|v| util::rpm_compare(&util::strip_v(v), &util::strip_v(latest)).is_ge()),
@@ -1118,17 +1118,17 @@ mod tests {
 
     #[test]
     fn restart_only_when_the_next_boot_has_the_latest() {
-        let apps = vec![App { name: "ChatGPT".into(), installed_rpm: Some("chatgpt".into()), ..Default::default() }];
+        let apps = vec![App { name: "Example Editor".into(), installed_rpm: Some("example-editor".into()), ..Default::default() }];
         let row = || {
-            let mut r = Row::new("ChatGPT", "rpm").versions("26.1201.41126-1", "26.1204.51411-1", false);
-            r.fix = Some("sudo rpm-ostree update --uninstall $(rpm -q chatgpt) --install chatgpt".into());
+            let mut r = Row::new("Example Editor", "rpm").versions("26.1201.41126-1", "26.1204.51411-1", false);
+            r.fix = Some("sudo rpm-ostree update --uninstall $(rpm -q example-editor) --install example-editor".into());
             r
         };
         let staged = |v: &str| system::StagedState {
             pending: true,
-            staged_rpms: ["chatgpt".to_string()].into(),
-            staged_versions: Some([("chatgpt".to_string(), v.to_string())].into()),
-            repo_rpms: ["chatgpt".to_string()].into(),
+            staged_rpms: ["example-editor".to_string()].into(),
+            staged_versions: Some([("example-editor".to_string(), v.to_string())].into()),
+            repo_rpms: ["example-editor".to_string()].into(),
             ..Default::default()
         };
         // The next boot has the latest: restart.
@@ -1139,15 +1139,15 @@ mod tests {
         let mut rows = vec![row()];
         note_restart(&mut rows, &staged("26.1201.41126-1"), &apps);
         assert_eq!(rows[0].fix.as_deref(), Some("sudo rpm-ostree upgrade"));
-        // Warp: its RPM version starts with "v", which the row leaves out.
-        let warp = vec![App { name: "Warp".into(), installed_rpm: Some("warp-terminal".into()), ..Default::default() }];
+        // An RPM whose version starts with "v", which the row leaves out.
+        let terminal = vec![App { name: "Example Terminal".into(), installed_rpm: Some("example-terminal".into()), ..Default::default() }];
         let next = system::StagedState {
             pending: true,
-            staged_versions: Some([("warp-terminal".to_string(), "v0.2026.12.16.08.18.stable_00-1".to_string())].into()),
+            staged_versions: Some([("example-terminal".to_string(), "v0.2026.12.16.08.18.stable_00-1".to_string())].into()),
             ..Default::default()
         };
-        let mut rows = vec![Row::new("Warp", "rpm").versions("v0.2026.12.02.08.21.stable_02-1", "v0.2026.12.16.08.18.stable_00-1", false)];
-        note_restart(&mut rows, &next, &warp);
+        let mut rows = vec![Row::new("Example Terminal", "rpm").versions("v0.2026.12.02.08.21.stable_02-1", "v0.2026.12.16.08.18.stable_00-1", false)];
+        note_restart(&mut rows, &next, &terminal);
         assert!(rows[0].fix.as_deref().unwrap().starts_with("Restart the computer"), "{:?}", rows[0].fix);
         // Nothing pending, still from a local file: the configured fix stays.
         let mut rows = vec![row()];
@@ -1157,22 +1157,22 @@ mod tests {
 
     #[test]
     fn an_uninstalled_rpm_waits_for_a_restart() {
-        let apps = vec![App { name: "Warp".into(), installed_rpm: Some("warp-terminal".into()), ..Default::default() }];
-        let warp = || vec![Row::new("Warp", "rpm").versions("1.0-1", "1.0-1", false)];
+        let apps = vec![App { name: "Example Terminal".into(), installed_rpm: Some("example-terminal".into()), ..Default::default() }];
+        let terminal = || vec![Row::new("Example Terminal", "rpm").versions("1.0-1", "1.0-1", false)];
         let has = |layered: &[&str], removed: &[&str]| system::StagedState {
             pending: !removed.is_empty(),
             layered: layered.iter().map(|p| p.to_string()).collect(),
             removed: removed.iter().map(|p| p.to_string()).collect(),
             ..Default::default()
         };
-        let mut rows = warp();
-        note_restart(&mut rows, &has(&["warp-terminal"], &[]), &apps);
-        assert_eq!((rows[0].status, &rows[0].remove), (Status::UpToDate, &Some(Removal::Rpm { package: "warp-terminal".into() })));
-        let mut rows = warp();
-        note_restart(&mut rows, &has(&[], &["warp-terminal"]), &apps);
+        let mut rows = terminal();
+        note_restart(&mut rows, &has(&["example-terminal"], &[]), &apps);
+        assert_eq!((rows[0].status, &rows[0].remove), (Status::UpToDate, &Some(Removal::Rpm { package: "example-terminal".into() })));
+        let mut rows = terminal();
+        note_restart(&mut rows, &has(&[], &["example-terminal"]), &apps);
         assert!(rows[0].leaving() && rows[0].remove.is_none());
         // Part of the system image: no way to uninstall it here.
-        let mut rows = warp();
+        let mut rows = terminal();
         note_restart(&mut rows, &has(&["gtk3-devel"], &[]), &apps);
         assert!(!rows[0].leaving() && rows[0].remove.is_none());
     }

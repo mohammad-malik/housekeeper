@@ -474,8 +474,8 @@ mod tests {
 
     #[test]
     fn reads_desktop_and_theme_files() {
-        let text = "[Desktop Entry]\nName=DemoApp\nIcon=demoapp\n[Desktop Action new]\nIcon=other\n";
-        assert_eq!(desktop_value(text, "Icon").as_deref(), Some("demoapp"));
+        let text = "[Desktop Entry]\nName=Example\nIcon=example\n[Desktop Action new]\nIcon=other\n";
+        assert_eq!(desktop_value(text, "Icon").as_deref(), Some("example"));
         assert_eq!(desktop_value("[Desktop Action x]\nIcon=a\n", "Icon"), None);
         let index = "[Icon Theme]\nInherits=breeze,hicolor\nDirectories=apps/48\n\n[apps/48]\nSize=48\nContext=Applications\n";
         assert_eq!(ini_value(index, "Icon Theme", "Inherits").as_deref(), Some("breeze,hicolor"));

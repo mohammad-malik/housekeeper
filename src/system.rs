@@ -238,7 +238,7 @@ pub struct StagedState {
 }
 
 /// Package versions the pending deployment adds, upgrades or downgrades, from `rpm-ostree db diff`:
-/// "  chatgpt 26.1201.41126-1 -> 26.1204.51411-1" under Upgraded/Downgraded, a NEVRA under Added.
+/// "  example-editor 26.1201.41126-1 -> 26.1204.51411-1" under Upgraded/Downgraded, a NEVRA under Added.
 fn parse_db_diff(text: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let mut section = "";
@@ -265,8 +265,8 @@ fn parse_db_diff(text: &str) -> HashMap<String, String> {
     out
 }
 
-/// Extract the RPM package name from a NEVRA like "chatgpt-26.1201.41126-1.x86_64"
-/// or "warp-terminal-v0.2026.12.02.08.21.stable_02-1.x86_64".
+/// Extract the RPM package name from a NEVRA like "example-editor-26.1201.41126-1.x86_64"
+/// or "example-terminal-v0.2026.12.02.08.21.stable_02-1.x86_64".
 fn nevra_name(nevra: &str) -> Option<&str> {
     let (nv, _rel) = nevra.rsplit_once('-')?;
     let (name, _ver) = nv.rsplit_once('-')?;
@@ -868,12 +868,12 @@ mod tests {
     fn knows_what_can_be_uninstalled_and_what_already_was() {
         let d = |repo: &[&str], files: &[&str]| serde_json::json!({"requested-packages": repo, "requested-local-packages": files});
         let set = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<HashSet<String>>();
-        let now = d(&["warp-terminal", "gtk3-devel"], &["demochat-0.21.3-1.x86_64"]);
+        let now = d(&["example-terminal", "gtk3-devel"], &["example-player-0.21.3-1.x86_64"]);
         let s = staged_state_from(Some(&now), None);
-        assert_eq!((s.layered, s.removed), (set(&["warp-terminal", "gtk3-devel", "demochat"]), set(&[])));
-        // Warp was uninstalled; DemoChat moved from a file to its repo, so it stays.
-        let s = staged_state_from(Some(&now), Some(&d(&["gtk3-devel", "demochat"], &[])));
-        assert_eq!((s.layered, s.removed), (set(&["gtk3-devel", "demochat"]), set(&["warp-terminal"])));
+        assert_eq!((s.layered, s.removed), (set(&["example-terminal", "gtk3-devel", "example-player"]), set(&[])));
+        // The terminal was uninstalled; the player moved from a file to its repo, so it stays.
+        let s = staged_state_from(Some(&now), Some(&d(&["gtk3-devel", "example-player"], &[])));
+        assert_eq!((s.layered, s.removed), (set(&["gtk3-devel", "example-player"]), set(&["example-terminal"])));
     }
 
     #[test]
@@ -918,17 +918,17 @@ mod tests {
     #[test]
     fn reads_staged_versions() {
         let diff = "ostree diff commit from: booted deployment (cb9b)\nostree diff commit to:   pending deployment (625a)\n\
-                    Upgraded:\n  chatgpt 26.1201.41126-1 -> 26.1204.51411-1\nAdded:\n  xkill-1.0.6-5.fc45.x86_64\nRemoved:\n  snapd-2.6-1.fc45.x86_64\n";
+                    Upgraded:\n  example-editor 26.1201.41126-1 -> 26.1204.51411-1\nAdded:\n  xkill-1.0.6-5.fc45.x86_64\nRemoved:\n  snapd-2.6-1.fc45.x86_64\n";
         let v = parse_db_diff(diff);
-        assert_eq!(v.get("chatgpt").map(String::as_str), Some("26.1204.51411-1"));
+        assert_eq!(v.get("example-editor").map(String::as_str), Some("26.1204.51411-1"));
         assert_eq!(v.get("xkill").map(String::as_str), Some("1.0.6-5.fc45"));
         assert!(!v.contains_key("snapd"), "a removed package isn't installed");
     }
 
     #[test]
     fn detects_staged_rpms() {
-        assert_eq!(nevra_name("chatgpt-26.1201.41126-1.x86_64"), Some("chatgpt"));
-        assert_eq!(nevra_name("warp-terminal-v0.2026.12.02.08.21.stable_02-1.x86_64"), Some("warp-terminal"));
+        assert_eq!(nevra_name("example-editor-26.1201.41126-1.x86_64"), Some("example-editor"));
+        assert_eq!(nevra_name("example-terminal-v0.2026.12.02.08.21.stable_02-1.x86_64"), Some("example-terminal"));
         assert_eq!(nevra_name("plain"), None);
 
         let booted = serde_json::json!({
@@ -936,38 +936,38 @@ mod tests {
             "container-image-reference-digest": "sha256:old",
             "requested-packages": ["snapd", "xkill"],
             "requested-local-packages": [
-                "chatgpt-26.1201.41126-1.x86_64",
-                "warp-terminal-v0.2026.12.02.08.21.stable_02-1.x86_64"
+                "example-editor-26.1201.41126-1.x86_64",
+                "example-terminal-v0.2026.12.02.08.21.stable_02-1.x86_64"
             ]
         });
         let staged = serde_json::json!({
             "staged": true,
             "container-image-reference-digest": "sha256:new",
-            "requested-packages": ["chatgpt", "snapd", "xkill"],
+            "requested-packages": ["example-editor", "snapd", "xkill"],
             "requested-local-packages": [
-                "warp-terminal-v0.2026.12.02.08.21.stable_02-1.x86_64"
+                "example-terminal-v0.2026.12.02.08.21.stable_02-1.x86_64"
             ]
         });
         let st = staged_state_from(Some(&booted), Some(&staged));
         assert!(st.pending);
-        assert!(st.staged_rpms.contains("chatgpt"), "switched from local to repo");
-        assert!(st.repo_rpms.contains("chatgpt"), "the next command starts from the pending deployment");
-        assert!(!staged_state_from(Some(&booted), None).repo_rpms.contains("chatgpt"), "still a local file");
-        assert!(!st.staged_rpms.contains("warp-terminal"), "unchanged local RPM is not staged");
+        assert!(st.staged_rpms.contains("example-editor"), "switched from local to repo");
+        assert!(st.repo_rpms.contains("example-editor"), "the next command starts from the pending deployment");
+        assert!(!staged_state_from(Some(&booted), None).repo_rpms.contains("example-editor"), "still a local file");
+        assert!(!st.staged_rpms.contains("example-terminal"), "unchanged local RPM is not staged");
 
         // Local RPM replaced with a newer version file.
-        let staged_warp = serde_json::json!({
+        let staged_terminal = serde_json::json!({
             "staged": true,
             "container-image-reference-digest": "sha256:old",
             "requested-packages": ["snapd", "xkill"],
             "requested-local-packages": [
-                "chatgpt-26.1201.41126-1.x86_64",
-                "warp-terminal-v0.2026.12.09.08.21.stable_01-1.x86_64"
+                "example-editor-26.1201.41126-1.x86_64",
+                "example-terminal-v0.2026.12.09.08.21.stable_01-1.x86_64"
             ]
         });
-        let st2 = staged_state_from(Some(&booted), Some(&staged_warp));
-        assert!(st2.staged_rpms.contains("warp-terminal"));
-        assert!(!st2.staged_rpms.contains("chatgpt"));
+        let st2 = staged_state_from(Some(&booted), Some(&staged_terminal));
+        assert!(st2.staged_rpms.contains("example-terminal"));
+        assert!(!st2.staged_rpms.contains("example-editor"));
         assert!(!st2.staged_rpms.contains("snapd"), "unchanged repo pkg on package-only staging");
     }
 }

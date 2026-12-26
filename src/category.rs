@@ -8,12 +8,12 @@ pub const ALL: [&str; 7] = ["Games", "Internet", "Development", "Media", "Docume
 
 /// Apps whose menu entry is missing, or says something less useful.
 const KNOWN: [(&str, &[&str]); 7] = [
-    ("Games", &["epic games launcher", "demo-service", "heroic", "prism launcher", "proton-ge", "protonplus", "protontricks", "sober", "demogame", "steam", "lutris", "bottles"]),
-    ("Internet", &["demoapp", "chat nightly", "discord", "firefox", "localsend", "demo vpn", "demostore", "demochat"]),
+    ("Games", &["epic games launcher", "heroic", "prism launcher", "proton-ge", "protonplus", "protontricks", "sober", "steam", "lutris", "bottles"]),
+    ("Internet", &["discord", "firefox", "localsend"]),
     ("Development", &["android platform tools", "chatgpt", "claude code", "claude desktop", "codex", "homebrew packages", "kontainer", "opencode", "rust", "warp", "zed", "t3 code (beta)"]),
-    ("Media", &["easy effects", "gwenview", "obs studio", "demomusic", "demolauncher", "vlc", "gimp"]),
+    ("Media", &["easy effects", "gwenview", "obs studio", "vlc", "gimp"]),
     ("Documents", &["okular", "zettlr", "obsidian"]),
-    ("Utilities", &["bitwarden password manager", "corex hardware monitor", "filelight", "flatseal", "furmark", "gear lever", "kcalc", "openrgb", "demopalette", "warehouse"]),
+    ("Utilities", &["bitwarden password manager", "corex hardware monitor", "filelight", "flatseal", "furmark", "gear lever", "kcalc", "openrgb", "warehouse"]),
     ("System", &["bazzite system image", "uefi dbx", "firmware", "flatpak runtimes", "flatpak runtimes (system)", "flatpak runtimes (user)"]),
 ];
 

@@ -45,7 +45,7 @@ pub struct App {
     /// With `installed_file`: the version is the word after this text, not the whole file.
     pub version_after: Option<String>,
     /// File inside the AppImage to search for the latest version string, for apps
-    /// that don't state their version anywhere else, e.g. "usr/bin/EpicGamesLauncher".
+    /// that don't state their version anywhere else, e.g. "usr/bin/app".
     pub version_in: Option<String>,
     // Where new versions come from.
     pub github: Option<String>,
@@ -53,8 +53,8 @@ pub struct App {
     pub asset: Option<String>,
     pub json_url: Option<String>,
     pub json_pointer: Option<String>,
-    /// A second source, newer than the main one but not to be installed yet (e.g. Discord's own
-    /// builds, ahead of the one DemoStore approves). When it is ahead, the row is flagged with
+    /// A second source, newer than the main one but not to be installed yet (e.g. the
+    /// app's own newest build, ahead of the one an add-on supports). When it is ahead, the row is flagged with
     /// `ahead_note` and no update button.
     pub ahead_json_url: Option<String>,
     pub ahead_json_pointer: Option<String>,
@@ -985,18 +985,18 @@ mod tests {
     #[test]
     fn flags_a_newer_unapproved_version() {
         let app = App {
-            name: "Nightly".into(),
+            name: "Example Chat".into(),
             json_url: Some("https://x/a.json".into()),
             json_pointer: Some("/v".into()),
             ahead_json_url: Some("https://x/b.json".into()),
             ahead_json_pointer: Some("/v".into()),
-            ahead_note: Some("Wait for DemoStore.".into()),
+            ahead_note: Some("Wait for Testlab.".into()),
             ..Default::default()
         };
-        let row = |installed: &str, latest: &str| Row::new("Nightly", "appimage").versions(installed, latest, false);
+        let row = |installed: &str, latest: &str| Row::new("Example Chat", "appimage").versions(installed, latest, false);
         // Up to date with the main source, but the other one is ahead: flagged, with no button.
         let r = app.flag_ahead(row("0.1.0.2498", "0.1.0.2498"), Some("2.0.101081".into()));
-        assert_eq!((r.status, r.latest.as_deref(), r.fix, r.note.as_deref()), (Status::Update, Some("2.0.101081"), None, Some("Wait for DemoStore.")));
+        assert_eq!((r.status, r.latest.as_deref(), r.fix, r.note.as_deref()), (Status::Update, Some("2.0.101081"), None, Some("Wait for Testlab.")));
         // Not ahead, unreadable, or a real update from the main source: left alone.
         assert_eq!(app.flag_ahead(row("2.0.1", "2.0.1"), Some("2.0.1".into())).status, Status::UpToDate);
         assert_eq!(app.flag_ahead(row("2.0.1", "2.0.1"), None).status, Status::UpToDate);
@@ -1013,10 +1013,10 @@ mod tests {
     #[test]
     fn reads_old_and_new_state() {
         let state: State =
-            serde_json::from_str(r#"{"demo vpn": "1.1.3", "demoapp": {"version": "0.2.51", "size": 10, "modified": 20}}"#)
+            serde_json::from_str(r#"{"my app": "1.1.3", "example": {"version": "0.2.51", "size": 10, "modified": 20}}"#)
                 .unwrap();
-        assert_eq!(state["demo vpn"], Recorded::Version("1.1.3".into()));
-        assert_eq!(state["demoapp"], Recorded::File { version: "0.2.51".into(), size: 10, modified: 20 });
+        assert_eq!(state["my app"], Recorded::Version("1.1.3".into()));
+        assert_eq!(state["example"], Recorded::File { version: "0.2.51".into(), size: 10, modified: 20 });
     }
 
     #[test]
@@ -1036,12 +1036,12 @@ mod tests {
     fn file_tied_versions_expire_when_the_file_changes() {
         let dir = std::env::temp_dir().join(format!("housekeeper-fp-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("DemoApp-0.2.50-linux-x64.AppImage");
+        let f = dir.join("Example-0.2.50-linux-x64.AppImage");
         std::fs::write(&f, b"new build").unwrap();
         let (size, modified) = fingerprint(&f).unwrap();
-        let app = App { name: "DemoApp".into(), ..Default::default() };
+        let app = App { name: "Example".into(), ..Default::default() };
         let mut state = State::new();
-        state.insert("demoapp".into(), Recorded::File { version: "0.2.51".into(), size, modified });
+        state.insert("example".into(), Recorded::File { version: "0.2.51".into(), size, modified });
         assert_eq!(app.remembered(&state, Some(&f)).as_deref(), Some("0.2.51"));
         std::fs::write(&f, b"replaced by hand").unwrap();
         assert_eq!(app.remembered(&state, Some(&f)), None);
@@ -1084,7 +1084,7 @@ mod tests {
         assert_eq!(status(app("1.0", false), "t3code-v1.0"), Status::UpToDate);
         assert_eq!(status(app("1.1", false), "v1.0"), Status::UpToDate);
         // An RPM repo's "v" tag against a version that didn't come from RPM.
-        let rpm = App { rpm_repo: Some("https://x".into()), rpm_name: Some("warp".into()), github: None, ..app("0.2026.12.02", false) };
+        let rpm = App { rpm_repo: Some("https://x".into()), rpm_name: Some("terminal".into()), github: None, ..app("0.2026.12.02", false) };
         assert_eq!(status(rpm, "v0.2026.12.09"), Status::Update);
         assert!(!app("beta-2.0", true).same_version("vbeta-2.0", "beta-2.0"));
         assert_eq!(app("beta-2.0", true).normalize("beta-2.0"), "beta-2.0");
@@ -1216,7 +1216,7 @@ mod tests {
         let mut env = LocalEnv { flatpaks_loaded: true, rpms_loaded: true, ..Default::default() };
         env.flatpaks.insert("org.x.Fast".into(), Some("1.2".into()));
         env.flatpaks.insert("org.x.NoVer".into(), None);
-        env.rpms.insert("warp".into(), vec![("0".into(), "1.0".into(), "1".into()), ("1".into(), "0.9".into(), "2".into())]);
+        env.rpms.insert("terminal".into(), vec![("0".into(), "1.0".into(), "1".into()), ("1".into(), "0.9".into(), "2".into())]);
         let mut state = State::new();
         state.insert("nover".into(), Recorded::Version("3.0".into()));
         let found = |app: App| app.presence_with_env(&state, &env).map(|f| (f.kind, f.version));
@@ -1226,7 +1226,7 @@ mod tests {
         // Not in the list: not installed, and the next installed_* key is tried.
         let next = App { installed_version: None, installed_file: Some("/nonexistent/housekeeper-v".into()), ..fp("Gone", "org.x.Gone") };
         assert!(found(next).is_none());
-        let rpm = |repo: Option<&str>| App { name: "Warp".into(), installed_rpm: Some("warp".into()), rpm_repo: repo.map(Into::into), rpm_name: Some("warp".into()), ..Default::default() };
+        let rpm = |repo: Option<&str>| App { name: "Terminal".into(), installed_rpm: Some("terminal".into()), rpm_repo: repo.map(Into::into), rpm_name: Some("terminal".into()), ..Default::default() };
         assert_eq!(found(rpm(None)), Some(("rpm", Some("1.0".into()))));
         assert_eq!(found(rpm(Some("https://x"))), Some(("rpm", Some("1:0.9-2".into()))));
         let missing = App { installed_rpm: Some("nope".into()), ..rpm(None) };
@@ -1257,8 +1257,8 @@ mod tests {
 
     #[test]
     fn quotes_names() {
-        assert_eq!(shell_word("DemoMusic"), "demomusic");
-        assert_eq!(shell_word("Demo VPN"), "'demo vpn'");
+        assert_eq!(shell_word("Firefox"), "firefox");
+        assert_eq!(shell_word("My App"), "'my app'");
         assert_eq!(shell_word("Bob's App"), r"'bob'\''s app'");
     }
 }

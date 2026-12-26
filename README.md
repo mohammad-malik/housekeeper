@@ -255,11 +255,10 @@ Use this for an app Housekeeper can't work out alone. Use **Add app** in the win
 
 ```toml
 [[app]]
-name = "DemoPalette"
-installed_appimage = "~/Applications/DemoPalette-x86_64.AppImage"
-github = "demoapps/demopalette"
-asset = "x86_64.AppImage"       # lets `housekeeper get` install it
-version_in = "usr/bin/demopalette"  # file inside the AppImage that holds the version
+name = "Neovim"
+installed_appimage = "~/Applications/nvim.appimage"
+github = "neovim/neovim"
+asset = "linux-x86_64.appimage"  # lets `housekeeper get` install it
 ```
 
 Each entry needs three things.
@@ -340,3 +339,7 @@ Housekeeper used to be called upcheck. On first start it copies your settings an
 ## License
 
 Housekeeper is free to use, change and share under the [MIT License](LICENSE).
+
+The Linux program also contains other people's work. [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt) lists each part with its copyright and licence. The release download includes both files, and its `install.sh` keeps a copy in `~/.local/share/licenses/housekeeper`.
+
+After changing `Cargo.lock` or the Rust version, build once, then run `python3 licenses/generate.py` to update the list.

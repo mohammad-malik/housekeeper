@@ -905,7 +905,7 @@ pub fn held_word(row: &Row, stage: Stage) -> Option<String> {
     match stage {
         Stage::Yourself if matches!(row.action(), Action::Open(_)) => Some("Download it yourself".into()),
         Stage::Yourself => Some("Needs a terminal".into()),
-        // "…, but DemoStore hasn't approved it yet"
+        // "…, but Testlab hasn't approved it yet"
         Stage::Waiting => {
             let who = row.note.as_deref()?.split_once(" hasn't approved")?.0.split_whitespace().next_back()?;
             Some(format!("Waiting for {who}"))
@@ -1040,7 +1040,7 @@ mod tests {
         assert_eq!(super::error_title("sources.toml line 12: expected"), "Your tracked apps file has a mistake on line 12");
         let fix = Row::new("System", "system").fix("Restart the computer to finish installing 45.1.");
         assert_eq!(super::row_note_for(&fix, &fix.action()).as_deref(), Some("Restart the computer to finish installing 45.1."));
-        let r = Row::new("DemoGame", "app").note("Look for news at https://example.com/.");
+        let r = Row::new("Example", "app").note("Look for news at https://example.com/.");
         assert_eq!(super::link_in(&r).as_deref(), Some("https://example.com/"));
         assert_eq!(super::link_in(&Row::new("x", "app").note("nothing here")), None);
         assert_eq!((super::source_label("flatpak user"), super::source_label("appimage, may self-update"), super::source_label("app")), ("Flatpak", "AppImage", "Direct download"));
@@ -1063,14 +1063,14 @@ mod tests {
 
     #[test]
     fn a_command_is_told_which_file_stops_it() {
-        let (ok, out) = super::run_shell("echo \"$HOUSEKEEPER_STOP_FILE\"", std::path::Path::new("/x/stop-1-demoapp"), |_| {});
-        assert!(ok && out.trim() == "/x/stop-1-demoapp", "{out}");
+        let (ok, out) = super::run_shell("echo \"$HOUSEKEEPER_STOP_FILE\"", std::path::Path::new("/x/stop-1-example"), |_| {});
+        assert!(ok && out.trim() == "/x/stop-1-example", "{out}");
     }
 
     #[test]
     fn only_a_download_can_be_stopped() {
         use crate::model::Action;
-        let (get, flatpak) = (Action::Run("housekeeper get demoapp".into()), Action::Run("flatpak update --user -y org.x".into()));
+        let (get, flatpak) = (Action::Run("housekeeper get example".into()), Action::Run("flatpak update --user -y org.x".into()));
         let line = |l: &str| Some(l.to_string());
         assert!(super::can_stop(&get, line("Downloading 1.0 of 2.0 MB, 50%").as_ref()));
         assert!(!super::can_stop(&get, line("Installing with Flatpak (user)...").as_ref()), "the swap runs to its end");
@@ -1124,8 +1124,8 @@ mod tests {
         use crate::model::Row;
         let dbx = Row::new("UEFI dbx", "firmware").versions("1", "2", false).note("Secure Boot's list. If you use rEFInd, it can stop.").fix("When you are sure, run it.");
         assert_eq!(short_reason(&dbx, Stage::Choice), "Boot risk");
-        let wait = Row::new("Discord", "app").versions("1", "2.0", false).note("DemoStore hasn't approved 2.0 yet. Try later.");
-        assert_eq!(short_reason(&wait, Stage::Waiting), "Waiting for DemoStore");
+        let wait = Row::new("Discord", "app").versions("1", "2.0", false).note("Testlab hasn't approved 2.0 yet. Try later.");
+        assert_eq!(short_reason(&wait, Stage::Waiting), "Waiting for Testlab");
         let late = Row::error("Repo", "rpm", "download failed: https://repo.example.com/a.rpm (request timed out)");
         assert_eq!(short_reason(&late, Stage::Broken), "repo.example.com didn't answer in time");
         let site = Row::new("V", "app").note("example.com doesn't list a version. Look there.");
@@ -1137,8 +1137,8 @@ mod tests {
 
     #[test]
     fn saved_choices_survive_missing_fields() {
-        let s: super::Saved = serde_json::from_str(r#"{"skipped":{"Warp":"2"}}"#).unwrap();
-        assert_eq!((s.skipped["Warp"].as_str(), s.categories.len(), s.done.len()), ("2", 0, 0));
+        let s: super::Saved = serde_json::from_str(r#"{"skipped":{"Firefox":"2"}}"#).unwrap();
+        assert_eq!((s.skipped["Firefox"].as_str(), s.categories.len(), s.done.len()), ("2", 0, 0));
     }
 
     #[test]
@@ -1197,10 +1197,10 @@ mod tests {
         assert_eq!(job_domain("distrobox upgrade --all"), "distrobox");
         assert_eq!(job_domain("ujust update"), "other:ujust update");
         // Each download is its own lane, before Housekeeper's path is put in and after.
-        let (a, b) = (job_domain("housekeeper get demomusic"), job_domain("housekeeper get demochat"));
+        let (a, b) = (job_domain("housekeeper get vlc"), job_domain("housekeeper get localsend"));
         assert!(a.starts_with("get:") && a != b);
-        assert!(job_domain("'/opt/flatpak-tools/housekeeper' get demomusic").starts_with("get:"));
-        assert!(job_domain("'/usr/bin/housekeeper' get demomusic").starts_with("get:"));
+        assert!(job_domain("'/opt/flatpak-tools/housekeeper' get vlc").starts_with("get:"));
+        assert!(job_domain("'/usr/bin/housekeeper' get vlc").starts_with("get:"));
     }
 
     #[test]
